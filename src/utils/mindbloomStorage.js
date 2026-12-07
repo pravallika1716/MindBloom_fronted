@@ -82,17 +82,68 @@ export const mindbloomStorage = {
   saveTherapySession(session) {
     try {
       const sessions = this.getTherapySessions();
+      const sessionId = session.id || "session_" + Date.now();
+      const existingIdx = sessions.findIndex(s => s.id === sessionId);
       const newSession = {
-        id: session.id || "session_" + Date.now(),
-        timestamp: new Date().toISOString(),
-        ...session
+        id: sessionId,
+        timestamp: session.timestamp || new Date().toISOString(),
+        is_synced: session.is_synced || false,
+        ...session,
       };
-      const updated = [newSession, ...sessions];
+      let updated;
+      if (existingIdx >= 0) {
+        updated = [...sessions];
+        updated[existingIdx] = newSession;
+      } else {
+        updated = [newSession, ...sessions];
+      }
       localStorage.setItem("mindbloom_therapy_sessions", JSON.stringify(updated));
       return updated;
     } catch (e) {
       console.error("Error saving therapy session:", e);
       return [];
+    }
+  },
+
+  getActiveChildId() {
+    try {
+      return localStorage.getItem("mindbloom_active_child_id");
+    } catch {
+      return null;
+    }
+  },
+
+  setActiveChildId(childId) {
+    try {
+      if (childId !== null && childId !== undefined) {
+        localStorage.setItem("mindbloom_active_child_id", String(childId));
+      } else {
+        localStorage.removeItem("mindbloom_active_child_id");
+      }
+    } catch (e) {
+      console.error("Error setting active child ID:", e);
+    }
+  },
+
+  getActiveAssessmentId() {
+    try {
+      return sessionStorage.getItem("mindbloom_active_assessment_id") || localStorage.getItem("mindbloom_active_assessment_id");
+    } catch {
+      return null;
+    }
+  },
+
+  setActiveAssessmentId(assessmentId) {
+    try {
+      if (assessmentId !== null && assessmentId !== undefined && String(assessmentId).trim().length > 0) {
+        sessionStorage.setItem("mindbloom_active_assessment_id", String(assessmentId));
+        localStorage.setItem("mindbloom_active_assessment_id", String(assessmentId));
+      } else {
+        sessionStorage.removeItem("mindbloom_active_assessment_id");
+        localStorage.removeItem("mindbloom_active_assessment_id");
+      }
+    } catch (e) {
+      console.error("Error setting active assessment ID:", e);
     }
   },
 

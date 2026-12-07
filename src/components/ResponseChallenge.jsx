@@ -1,17 +1,18 @@
-import React, { useState, useEffect, useRef } from "react";
+import { useState, useRef } from "react";
 import { 
   ArrowLeft, 
   Volume2, 
   RotateCcw, 
   Check, 
-  Sparkles, 
-  Trophy, 
-  Activity,
   Terminal,
   ChevronDown,
-  ChevronUp
+  ChevronUp,
+  ShieldCheck,
+  TrendingUp,
+  Zap
 } from "lucide-react";
 import { mindbloomStorage } from "../utils/mindbloomStorage";
+import { startGameSession, recordGameEvent, completeGameSession } from "../services/api";
 
 // Themes data structure
 const THEME_CONTENT = {
@@ -96,7 +97,15 @@ const speakWord = (word) => {
   window.speechSynthesis.speak(speech);
 };
 
-export default function ResponseChallenge({ onClose }) {
+const getNow = () => Date.now();
+const getRandomInt = (max) => Math.floor(Math.random() * max);
+const getRandomSessionId = () => "res_" + Math.floor(100000 + Math.random() * 900000);
+const shuffleItems = (list) => [...list].sort(() => Math.random() - 0.5);
+
+export default function ResponseChallenge({ onClose, participant, participantId, onSessionCompleted, assessmentId }) {
+  const activeParticipantId = participantId || participant?.id || participant?.child_id;
+  const participantName = participant?.name || "Participant";
+
   // Game state workflow: START, PLAY, COMPLETE
   const [gameState, setGameState] = useState("START");
   const [selectedTheme, setSelectedTheme] = useState("");
@@ -120,87 +129,178 @@ export default function ResponseChallenge({ onClose }) {
   const [showTelemetryDrawer, setShowTelemetryDrawer] = useState(false);
   const [roundStartTime, setRoundStartTime] = useState(0);
 
+  // Backend Integration state
+  const [backendSessionId, setBackendSessionId] = useState(null);
+  const [backendAnalysis, setBackendAnalysis] = useState(null);
+  const [backendError, setBackendError] = useState("");
+  const [isSyncing, setIsSyncing] = useState(false);
+  const sessionCompletedRef = useRef(false);
+  const idempotencyKeyRef = useRef(null);
+
+  const sendEvent = async (eventType, eventData, latencyMs) => {
+    if (!backendSessionId) return;
+    try {
+      await recordGameEvent(backendSessionId, {
+        event_type: eventType,
+        event_data: eventData,
+        latency_ms: latencyMs,
+      });
+    } catch (err) {
+      console.warn(`[ResponseChallenge] Failed to record event ${eventType}:`, err);
+    }
+  };
+
   // Initialize a new round
   const setupRound = (roundIndex, themeKey) => {
     const list = THEME_CONTENT[themeKey];
     
     // 1. Pick a random target item
-    const targetIdx = Math.floor(Math.random() * list.length);
+    const targetIdx = getRandomInt(list.length);
     const target = list[targetIdx];
     
     // 2. Pick 3 distinct wrong options
     const remaining = list.filter(item => item.name !== target.name);
     
     // Shuffle remaining list to pick three random items
-    const shuffledRemaining = [...remaining].sort(() => Math.random() - 0.5);
+    const shuffledRemaining = shuffleItems(remaining);
     const incorrectChoices = shuffledRemaining.slice(0, 3);
     
     // 3. Combine and shuffle all 4 choices
     const combinedOptions = [target, ...incorrectChoices];
-    const shuffledOptions = [...combinedOptions].sort(() => Math.random() - 0.5);
+    const shuffledOptions = shuffleItems(combinedOptions);
     
     setTargetItem(target);
     setOptions(shuffledOptions);
     setWrongIndices([]);
     setFeedback({ text: "Tap the correct match below!", type: "info" });
     setIsLocked(false);
-    setRoundStartTime(Date.now());
+    setRoundStartTime(getNow());
+
+    sendEvent("PROMPT_VOICED", { round: roundIndex, theme: themeKey, target: target.name });
   };
 
   // Trigger game start
-  const handleThemeSelection = (themeKey) => {
+  const handleThemeSelection = async (themeKey) => {
+    sessionCompletedRef.current = false;
+    setBackendAnalysis(null);
+    setBackendError("");
+
     setSelectedTheme(themeKey);
     setRoundNumber(1);
     setWrongAttempts(0);
     setTotalAttempts(0);
     setCorrectAnswersCount(0);
     setResponseTimes([]);
-    setSessionID("res_" + Math.floor(100000 + Math.random() * 900000));
+    const freshId = getRandomSessionId();
+    setSessionID(freshId);
     setGameState("PLAY");
     setupRound(1, themeKey);
+
+    if (activeParticipantId) {
+      const idempKey = `rc_${activeParticipantId}_${getNow()}`;
+      idempotencyKeyRef.current = idempKey;
+      try {
+        const started = await startGameSession(activeParticipantId, "response-challenge", {
+          idempotency_key: idempKey,
+          assessment_id: assessmentId || mindbloomStorage.getActiveAssessmentId() || undefined,
+        });
+        if (started?.session_id) {
+          setBackendSessionId(started.session_id);
+          setSessionID(started.session_id);
+        }
+      } catch (err) {
+        console.warn("[ResponseChallenge] Backend session start warning:", err);
+        setBackendError(err.message || "Working in local mode");
+      }
+    }
+  };
+
+  const finishGame = async (finalAttempts, finalWrong, finalTimes) => {
+    if (sessionCompletedRef.current) return;
+    sessionCompletedRef.current = true;
+    setGameState("COMPLETE");
+
+    const finalAcc = finalAttempts > 0 ? ((10 / finalAttempts) * 100) : 100;
+    const duration = Math.round(finalTimes.reduce((a, b) => a + b, 0));
+    const avgReactionMs = finalTimes.length > 0 
+      ? Math.round((finalTimes.reduce((a, b) => a + b, 0) / finalTimes.length) * 1000)
+      : 1200;
+
+    // 1. Local fallback storage
+    mindbloomStorage.saveTherapySession({
+      game_name: "Response Challenge",
+      level: `${selectedTheme.charAt(0).toUpperCase() + selectedTheme.slice(1)} (10 Rounds)`,
+      child_id: activeParticipantId || "child_dev_123",
+      correct_matches: 10,
+      wrong_attempts: finalWrong,
+      total_attempts: finalAttempts,
+      accuracy: parseFloat(finalAcc.toFixed(1)),
+      completion_time: duration,
+      is_synced: !!backendSessionId,
+    });
+
+    // 2. Authoritative backend completion
+    if (backendSessionId) {
+      setIsSyncing(true);
+      try {
+        const res = await completeGameSession(backendSessionId, {
+          accuracy: parseFloat(finalAcc.toFixed(1)),
+          completion_time_sec: duration,
+          reaction_time_ms: avgReactionMs,
+          completion_rate: 1.0,
+          total_attempts: finalAttempts,
+          correct_matches: 10,
+          wrong_attempts: finalWrong,
+        });
+        if (res?.analysis) {
+          setBackendAnalysis(res.analysis);
+        }
+        if (onSessionCompleted) {
+          onSessionCompleted(res);
+        }
+      } catch (err) {
+        console.warn("[ResponseChallenge] Backend completion submission error:", err);
+        setBackendError(err.message || "Failed to submit final metrics to backend");
+      } finally {
+        setIsSyncing(false);
+      }
+    }
   };
 
   // Option selection handler
   const handleOptionClick = (option, index) => {
     if (isLocked || wrongIndices.includes(index)) return;
     
-    setTotalAttempts(prev => prev + 1);
+    const newTotal = totalAttempts + 1;
+    setTotalAttempts(newTotal);
     
     if (option.name === targetItem.name) {
       // Correct Match!
-      const timeTaken = (Date.now() - roundStartTime) / 1000;
-      setResponseTimes(prev => [...prev, timeTaken]);
+      const timeTaken = (getNow() - roundStartTime) / 1000;
+      const updatedTimes = [...responseTimes, timeTaken];
+      setResponseTimes(updatedTimes);
       setCorrectAnswersCount(prev => prev + 1);
       
       setFeedback({ text: "Great job! 🌟", type: "success" });
       setIsLocked(true);
+      sendEvent("OPTION_CORRECT", { round: roundNumber, selected: option.name, time_taken_sec: timeTaken }, Math.round(timeTaken * 1000));
       
       // Delay 1.2 seconds, then advance
       setTimeout(() => {
         if (roundNumber === 10) {
-          setGameState("COMPLETE");
-          const finalAcc = totalAttempts > 0 ? ((10 / totalAttempts) * 100) : 100;
-          mindbloomStorage.saveTherapySession({
-            game_name: "Response Challenge",
-            level: `${selectedTheme.charAt(0).toUpperCase() + selectedTheme.slice(1)} (10 Rounds)`,
-            correct_matches: 10,
-            wrong_attempts: wrongAttempts,
-            total_attempts: totalAttempts,
-            accuracy: parseFloat(finalAcc.toFixed(1)),
-            completion_time: Math.round(responseTimes.reduce((a, b) => a + b, 0) + timeTaken)
-          });
+          finishGame(newTotal, wrongAttempts, updatedTimes);
         } else {
-          setRoundNumber(prev => {
-            const nextRound = prev + 1;
-            setupRound(nextRound, selectedTheme);
-            return nextRound;
-          });
+          const nextRound = roundNumber + 1;
+          setRoundNumber(nextRound);
+          setupRound(nextRound, selectedTheme);
         }
       }, 1200);
     } else {
       // Incorrect Match
-      setWrongAttempts(prev => prev + 1);
+      const newWrong = wrongAttempts + 1;
+      setWrongAttempts(newWrong);
       setWrongIndices(prev => [...prev, index]);
+      sendEvent("OPTION_WRONG", { round: roundNumber, selected: option.name, expected: targetItem.name });
       setFeedback({ text: "Let's try again 😊", type: "warning" });
     }
   };
@@ -422,7 +522,7 @@ export default function ResponseChallenge({ onClose }) {
               Challenge Complete! 🌟
             </h2>
             <p className="text-gray-500 dark:text-gray-400 mb-8 max-w-md text-lg">
-              You completed the Response Challenge game. Excellent visual focus!
+              {participantName ? `Completed for ${participantName}! Excellent visual response speed.` : "You completed the Response Challenge game. Excellent visual focus!"}
             </p>
 
             {/* Results Grid */}
@@ -445,6 +545,47 @@ export default function ResponseChallenge({ onClose }) {
               </div>
             </div>
 
+            {/* Backend Clinical Verification Analysis Card */}
+            {backendAnalysis ? (
+              <div className="w-full max-w-2xl my-4 p-4 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-left">
+                <div className="flex items-center gap-2 text-emerald-800 dark:text-emerald-300 font-semibold mb-2">
+                  <ShieldCheck size={20} className="text-emerald-600 dark:text-emerald-400" />
+                  <span>Clinical Record Synchronized</span>
+                </div>
+                <p className="text-sm text-emerald-700 dark:text-emerald-300 font-medium mb-3">
+                  Status: <span className="font-bold">{backendAnalysis.status}</span>
+                </p>
+                <div className="grid grid-cols-2 gap-3 text-xs text-gray-700 dark:text-gray-300">
+                  <div className="bg-white/80 dark:bg-gray-900/60 p-2.5 rounded-xl border border-emerald-100 dark:border-emerald-900/50 flex items-center gap-2">
+                    <TrendingUp size={16} className="text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    <div>
+                      <div className="text-gray-500 dark:text-gray-400">Accuracy Trend</div>
+                      <div className="font-bold text-sm text-gray-900 dark:text-white">
+                        {backendAnalysis.accuracy_delta > 0 ? `+${backendAnalysis.accuracy_delta}%` : `${backendAnalysis.accuracy_delta}%`}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="bg-white/80 dark:bg-gray-900/60 p-2.5 rounded-xl border border-emerald-100 dark:border-emerald-900/50 flex items-center gap-2">
+                    <Zap size={16} className="text-blue-600 dark:text-blue-400 shrink-0" />
+                    <div>
+                      <div className="text-gray-500 dark:text-gray-400">Speed Delta</div>
+                      <div className="font-bold text-sm text-gray-900 dark:text-white">
+                        {backendAnalysis.speed_delta_seconds > 0 ? `+${backendAnalysis.speed_delta_seconds}s faster` : `${backendAnalysis.speed_delta_seconds}s`}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : isSyncing ? (
+              <div className="w-full max-w-2xl my-4 p-4 rounded-2xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 text-center text-sm text-blue-700 dark:text-blue-300 animate-pulse">
+                Synchronizing results with participant record…
+              </div>
+            ) : backendError ? (
+              <div className="w-full max-w-2xl my-4 p-3 rounded-2xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-300 text-center">
+                Saved locally: {backendError}
+              </div>
+            ) : null}
+
             {/* Telemetry panel for developer/clinician validation */}
             <details className="w-full max-w-2xl bg-gray-50 dark:bg-gray-800/30 border border-gray-200 dark:border-gray-800 rounded-2xl text-left overflow-hidden mb-8">
               <summary 
@@ -462,7 +603,12 @@ export default function ResponseChallenge({ onClose }) {
                   The JSON below is stored in the local frontend state and is structured to sync with MindBloom's cognitive screening analytics models:
                 </p>
                 <pre className="bg-gray-900 text-gray-100 p-4 rounded-xl text-xs font-mono overflow-x-auto max-h-56">
-                  <code>{JSON.stringify(telemetryData, null, 2)}</code>
+                  <code>{JSON.stringify({
+                    ...telemetryData,
+                    participant_id: activeParticipantId || "child_dev_123",
+                    participant_name: participantName,
+                    backend_synced: !!backendAnalysis,
+                  }, null, 2)}</code>
                 </pre>
               </div>
             </details>

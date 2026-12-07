@@ -1,364 +1,1067 @@
-import React, { useState, useEffect } from "react";
-import { useNavigate } from "react-router-dom";
+import { useEffect, useRef, useState } from "react";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import Navbar from "../components/Navbar";
 import {
-  UploadCloud,
-  Video,
-  Brain,
-  Eye,
-  CheckCircle2,
-  Sparkles,
-  ArrowRight,
-  Play,
-  RotateCcw,
-  Activity,
-  Layers,
-  FileCheck
+  Video, Brain, Eye, CheckCircle2, ArrowRight,
+  RotateCcw, Activity, Layers, FileCheck, ShieldCheck, AlertCircle, Loader2,
+  Play, RefreshCw, Stethoscope, Clock, Gamepad2
 } from "lucide-react";
+import {
+  getChildProfiles,
+  getBiometricStatus,
+  enrollChildFace,
+  createVideoChallenge,
+  analyzeUploadedVideo,
+  getUserRole,
+  createAssessment,
+  startAssessmentVideo,
+  getAssessmentVideoStatus,
+  getAssessmentVideoResult,
+  getParticipantAssessments,
+} from "../services/api";
 import { mindbloomStorage } from "../utils/mindbloomStorage";
+
+const CHALLENGE_INSTRUCTIONS = {
+  blink: "Blink naturally when the recording begins.",
+  turn_left: "Slowly turn your head to your LEFT, then face the camera again.",
+  turn_right: "Slowly turn your head to your RIGHT, then face the camera again.",
+  nod: "Slowly nod your head DOWN, then return to a forward-facing position.",
+};
+
+const STATUS_LABELS = {
+  success: "Video processing completed",
+  VIDEO_COMPLETED: "Video assessment completed",
+  VIDEO_PROCESSING: "Video session in progress",
+  FAILED: "Video assessment halted / failed",
+  video_model_not_available: "Video features extracted — classifier unavailable",
+  insufficient_video_data: "Not enough usable video frames",
+  participant_mismatch: "Participant verification failed",
+  identity_uncertain: "Participant identity could not be confirmed",
+  no_face_detected: "No face detected during verification",
+  multiple_faces_detected: "More than one face detected",
+  missing_reference_template: "Participant enrollment required",
+  liveness_failed: "Liveness challenge was not completed",
+  dependency_unavailable: "A video-processing dependency is unavailable",
+  processing_error: "Video processing failed",
+  error: "Video analysis could not be completed",
+};
 
 export default function Upload({ darkMode, setDarkMode }) {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const urlParticipantId = searchParams.get("participantId");
+  const urlAssessmentId = searchParams.get("assessmentId");
 
-  const [selectedFile, setSelectedFile] = useState(null);
-  const [isAnalyzing, setIsAnalyzing] = useState(false);
-  const [analysisProgress, setAnalysisProgress] = useState(0);
-  const [currentStage, setCurrentStage] = useState("");
+  const [profiles, setProfiles] = useState([]);
+  const [childId, setChildId] = useState(urlParticipantId || "");
+  const [biometricStatus, setBiometricStatus] = useState(null);
+  const [assessmentsList, setAssessmentsList] = useState([]);
+  const [activeAssessmentId, setActiveAssessmentId] = useState(
+    urlAssessmentId || mindbloomStorage.getActiveAssessmentId() || null
+  );
+  const [caregiverName, setCaregiverName] = useState("");
+  const [caregiverConsent, setCaregiverConsent] = useState(false);
+  const [referencePhoto, setReferencePhoto] = useState(null);
+  const [videoFile, setVideoFile] = useState(null);
+  const [challenge, setChallenge] = useState(null);
   const [results, setResults] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [loadingProfiles, setLoadingProfiles] = useState(true);
+  const [loadingAssessments, setLoadingAssessments] = useState(false);
+  const [error, setError] = useState("");
+  const [mode, setMode] = useState("camera"); // "camera" | "upload"
+  const [previewActive, setPreviewActive] = useState(false);
+  const [previewNotice, setPreviewNotice] = useState("");
+  const videoRef = useRef(null);
+  const previewStreamRef = useRef(null);
 
-  // Simulated CV gaze tracking points on canvas
-  const [gazePoints, setGazePoints] = useState([
-    { x: 48, y: 42, active: true },
-    { x: 52, y: 44, active: true },
-    { x: 45, y: 60, active: false }
-  ]);
+  const userRole = getUserRole();
+  const isCaregiver = userRole === "CAREGIVER";
+  const isClinician = userRole === "CLINICIAN";
 
-  const PIPELINE_STAGES = [
-    "Initializing MediaPipe 468-point Face Mesh...",
-    "Estimating 3D Eye Gaze Vectors & Pupillary Fixation...",
-    "Measuring Joint Attention & Turn-Taking Latency...",
-    "Evaluating Affective Expression & Facial Micro-Movements...",
-    "Computing Temporal Attention Consistency via LSTM..."
-  ];
+  // 1. Fetch authorized child profiles
+  useEffect(() => {
+    if (urlAssessmentId) {
+      mindbloomStorage.setActiveAssessmentId(urlAssessmentId);
+    }
+    let active = true;
+    getChildProfiles()
+      .then((items) => {
+        if (!active) return;
+        setProfiles(items || []);
+        if (items?.length) {
+          const stored = urlParticipantId || mindbloomStorage.getActiveChildId();
+          const match = items.find((i) => String(i.id) === String(stored));
+          const initialId = match ? String(match.id) : String(items[0].id);
+          setChildId(initialId);
+          mindbloomStorage.setActiveChildId(initialId);
+        }
+      })
+      .catch((err) => {
+        if (active) setError(err.message);
+      })
+      .finally(() => {
+        if (active) setLoadingProfiles(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [urlParticipantId, urlAssessmentId]);
 
-  const handleStartAnalysis = (fileName = "clinical_toddler_interaction_assessment.mp4") => {
-    setSelectedFile({ name: fileName });
-    setIsAnalyzing(true);
-    setAnalysisProgress(5);
-    setCurrentStage(PIPELINE_STAGES[0]);
-    setResults(null);
+  // 2. Fetch biometric status and assessments for selected child
+  useEffect(() => {
+    if (!childId) return;
 
-    let progress = 5;
-    const interval = setInterval(() => {
-      progress += 15;
-      if (progress >= 100) {
-        clearInterval(interval);
-        setAnalysisProgress(100);
-        setCurrentStage("Analysis Complete!");
-        
-        // Generate metrics
-        const metrics = {
-          completed: true,
-          videoName: fileName,
-          eyeContactScore: 68,
-          gazeDeviation: "14.2° (Moderate deviation)",
-          jointAttentionLatency: 1.4,
-          expressionStability: "Stable (Affective variability within expected range)",
-          attentionConsistency: 72,
-          timestamp: new Date().toISOString()
-        };
+    let active = true;
+    getBiometricStatus(childId)
+      .then((status) => {
+        if (active) setBiometricStatus(status);
+      })
+      .catch((err) => {
+        if (active) {
+          setBiometricStatus(null);
+          console.warn("Biometrics fetch notice:", err.message);
+        }
+      });
 
-        mindbloomStorage.saveVideoScreening(metrics);
-        setResults(metrics);
-        setIsAnalyzing(false);
-      } else {
-        setAnalysisProgress(progress);
-        const stageIndex = Math.min(PIPELINE_STAGES.length - 1, Math.floor((progress / 100) * PIPELINE_STAGES.length));
-        setCurrentStage(PIPELINE_STAGES[stageIndex]);
+    Promise.resolve().then(() => {
+      if (active) setLoadingAssessments(true);
+    });
+    getParticipantAssessments(childId)
+      .then((list) => {
+        if (active) setAssessmentsList(list || []);
+      })
+      .catch((err) => {
+        if (active) {
+          setAssessmentsList([]);
+          console.warn("Assessments list notice:", err.message);
+        }
+      })
+      .finally(() => {
+        if (active) setLoadingAssessments(false);
+      });
 
-        // Jiggle simulated gaze vectors
-        setGazePoints([
-          { x: 45 + Math.random() * 10, y: 40 + Math.random() * 10, active: true },
-          { x: 50 + Math.random() * 8, y: 42 + Math.random() * 8, active: true },
-          { x: 35 + Math.random() * 30, y: 55 + Math.random() * 15, active: false }
-        ]);
-      }
-    }, 600);
-  };
+    return () => {
+      active = false;
+    };
+  }, [childId]);
 
-  const handleFileInput = (e) => {
-    if (e.target.files && e.target.files[0]) {
-      handleStartAnalysis(e.target.files[0].name);
+  // Helper to refresh assessment list
+  const refreshAssessments = async (cid) => {
+    const targetId = cid || childId;
+    if (!targetId) return;
+    try {
+      const list = await getParticipantAssessments(targetId);
+      setAssessmentsList(list || []);
+    } catch (err) {
+      console.warn("Failed refreshing assessments:", err);
     }
   };
 
+  // Caregiver: Enroll reference photo
+  const handleEnrollment = async () => {
+    setError("");
+    if (!childId || !referencePhoto || caregiverName.trim().length < 2 || !caregiverConsent) {
+      setError("Select a child, provide a reference photo and caregiver name, and confirm consent.");
+      return;
+    }
+    setBusy(true);
+    try {
+      await enrollChildFace(childId, referencePhoto, caregiverName.trim());
+      setBiometricStatus(await getBiometricStatus(childId));
+      setReferencePhoto(null);
+      setCaregiverConsent(false);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+      if (mode === "camera") {
+        startCameraPreview();
+      } else {
+        stopCameraPreview();
+      }
+    }
+  };
+
+  const stopCameraPreview = () => {
+    if (previewStreamRef.current) {
+      previewStreamRef.current.getTracks().forEach((track) => track.stop());
+      previewStreamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setPreviewActive(false);
+  };
+
+  const startCameraPreview = async () => {
+    setPreviewNotice("");
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+      setPreviewNotice("Live browser preview is unavailable; backend camera capture will still run.");
+      return;
+    }
+    try {
+      stopCameraPreview();
+      const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+      previewStreamRef.current = stream;
+      setPreviewActive(true);
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        videoRef.current.play().catch(() => {});
+      }
+    } catch {
+      setPreviewNotice("Browser camera preview permission denied or unavailable; backend camera capture will still run.");
+    }
+  };
+
+  useEffect(() => {
+    if (mode !== "camera") {
+      stopCameraPreview();
+    }
+  }, [mode]);
+
+  useEffect(() => {
+    return () => {
+      stopCameraPreview();
+    };
+  }, []);
+
+  // P6: Start Live Webcam Video Assessment (Caregiver Only)
+  const handleStartLiveAssessment = async (existingAsmId = null) => {
+    if (busy) return;
+    setError("");
+    setResults(null);
+    setBusy(true);
+
+    // Release any active browser preview stream before backend cv2.VideoCapture(0)
+    // to prevent concurrent webcam access contention.
+    stopCameraPreview();
+
+    try {
+      let asmId = existingAsmId || activeAssessmentId;
+
+      // 1. Create Assessment anchor if starting a fresh session
+      if (!asmId) {
+        const created = await createAssessment(childId);
+        asmId = created.assessment_id || created.id;
+        setActiveAssessmentId(asmId);
+      }
+      mindbloomStorage.setActiveAssessmentId(asmId);
+      mindbloomStorage.setActiveChildId(childId);
+
+      // 2. Initiate video session
+      const enforceBio = Boolean(biometricStatus?.is_enrolled && biometricStatus?.consent_obtained);
+      const startRes = await startAssessmentVideo(asmId, {
+        source: 0,
+        duration_seconds: 15,
+        enforce_verification: enforceBio,
+      });
+
+      // 3. Inspect final status & result
+      const statusRes = await getAssessmentVideoStatus(asmId);
+
+      let finalResult = null;
+      try {
+        finalResult = await getAssessmentVideoResult(asmId);
+      } catch {
+        finalResult = startRes.video_assessment || null;
+      }
+
+      setResults({
+        assessment_id: asmId,
+        status: statusRes.status || startRes.status,
+        attempt_number: startRes.attempt_number || statusRes.video?.attempt_number || 1,
+        video_score: finalResult?.video_score ?? null,
+        video_confidence: finalResult?.video_confidence ?? null,
+        feature_count: finalResult?.feature_count ?? statusRes.video?.feature_count ?? null,
+        valid_frame_ratio: finalResult?.valid_frame_ratio ?? statusRes.video?.valid_frame_ratio ?? null,
+        deepface_success_ratio: finalResult?.feature_vector?.deepface_success_ratio ?? null,
+        experimental_video_prediction: finalResult?.experimental_video_prediction ?? null,
+        experimental_synthetic_47_prediction: finalResult?.experimental_synthetic_47_prediction ?? null,
+        verification_status: finalResult?.verification?.verification_status || statusRes.video?.verification_status || "not_enforced",
+        mediapipe: finalResult?.mediapipe || finalResult?.mediapipe_summary || {},
+        vit: finalResult?.vit || {},
+        detail: finalResult?.detail || (statusRes.status === "FAILED" ? "Assessment session halted." : "Session completed."),
+        recovery_guidance: finalResult?.recovery_guidance || null,
+        videoName: "Live Webcam Session (Camera 0)",
+      });
+
+      await refreshAssessments(childId);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+      if (mode === "camera") {
+        startCameraPreview();
+      } else {
+        stopCameraPreview();
+      }
+    }
+  };
+
+  // Clinician & Caregiver: View existing assessment result
+  const handleViewAssessmentResult = async (asmId) => {
+    setError("");
+    setBusy(true);
+    try {
+      const res = await getAssessmentVideoResult(asmId);
+      setActiveAssessmentId(asmId);
+      setResults({
+        assessment_id: asmId,
+        status: res.status,
+        attempt_number: res.attempt_number,
+        total_attempts: res.total_attempts,
+        video_score: res.video_score ?? null,
+        video_confidence: res.video_confidence ?? null,
+        feature_count: res.feature_count ?? null,
+        valid_frame_ratio: res.valid_frame_ratio ?? null,
+        deepface_success_ratio: res.feature_vector?.deepface_success_ratio ?? null,
+        experimental_video_prediction: res.experimental_video_prediction ?? null,
+        experimental_synthetic_47_prediction: res.experimental_synthetic_47_prediction ?? null,
+        verification_status: res.verification?.verification_status || res.verification_status || "not_enforced",
+        mediapipe: res.mediapipe || {},
+        vit: res.vit || {},
+        detail: res.detail || "Saved clinical video assessment record.",
+        recovery_guidance: res.recovery_guidance || null,
+        videoName: `Assessment Session (${asmId.slice(0, 12)}…)`,
+      });
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+      if (mode === "camera") {
+        startCameraPreview();
+      } else {
+        stopCameraPreview();
+      }
+    }
+  };
+
+  // Legacy Liveness & File Upload flow
+  const handleChallenge = async () => {
+    setError("");
+    setResults(null);
+    setVideoFile(null);
+    setBusy(true);
+    try {
+      setChallenge(await createVideoChallenge());
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+      if (mode === "camera") {
+        startCameraPreview();
+      } else {
+        stopCameraPreview();
+      }
+    }
+  };
+
+  const handleAnalysis = async () => {
+    setError("");
+    if (!videoFile || !challenge?.challenge || !childId) {
+      setError("Choose a video recorded after receiving the liveness instruction.");
+      return;
+    }
+    if (videoFile.size > 100 * 1024 * 1024) {
+      setError("The selected video exceeds the 100 MB upload limit.");
+      return;
+    }
+    setBusy(true);
+    setResults(null);
+    try {
+      let asmId = activeAssessmentId;
+      if (!asmId) {
+        const created = await createAssessment(childId);
+        asmId = created.assessment_id || created.id;
+        setActiveAssessmentId(asmId);
+        mindbloomStorage.setActiveAssessmentId(asmId);
+      }
+      const response = await analyzeUploadedVideo({
+        childId, videoFile, challengeToken: challenge.challenge, durationSeconds: 30, assessmentId: asmId,
+      });
+      setResults({ ...response, videoName: videoFile.name });
+      setChallenge(null);
+      await refreshAssessments(childId);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+      if (mode === "camera") {
+        startCameraPreview();
+      } else {
+        stopCameraPreview();
+      }
+    }
+  };
+
+  const resetAssessment = () => {
+    setResults(null);
+    setVideoFile(null);
+    setChallenge(null);
+    setActiveAssessmentId(null);
+    setError("");
+  };
+
+  const selectedChild = profiles.find((profile) => String(profile.id) === childId);
+
   return (
     <div className="min-h-screen bg-slate-100 dark:bg-gray-950 transition-colors duration-300">
-
       <Navbar darkMode={darkMode} setDarkMode={setDarkMode} />
-
       <div className="p-6 md:p-10 max-w-7xl mx-auto">
-
-        <h1 className="text-4xl md:text-5xl font-bold mb-3 text-gray-900 dark:text-white">
-          Computer Vision Video Screening
-        </h1>
-
-        <p className="text-gray-600 dark:text-gray-400 text-lg mb-10">
-          Upload or simulate child interaction videos for AI-powered facial landmarking, eye-gaze tracking, and behavioral attention analysis.
-        </p>
-
-        {/* ================= MAIN INTERACTION PANEL ================= */}
-        {!isAnalyzing && !results && (
-          <div className="bg-white dark:bg-gray-900 rounded-3xl p-10 md:p-14 shadow-sm border-2 border-dashed border-violet-300 dark:border-gray-700 flex flex-col items-center justify-center text-center">
-
-            <div className="w-24 h-24 rounded-full bg-violet-100 dark:bg-violet-950/60 flex items-center justify-center text-violet-600 dark:text-violet-400 mb-6">
-              <UploadCloud size={48} />
-            </div>
-
-            <h2 className="text-3xl font-bold mb-4 text-gray-900 dark:text-white">
-              Upload Child Interaction Video
-            </h2>
-
-            <p className="text-gray-500 dark:text-gray-400 mb-8 max-w-xl text-base leading-relaxed">
-              Our automated computer vision pipeline analyzes eye gaze consistency, joint attention response times, and facial expressions during clinical or caregiver interactions.
+        <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 mb-3">
+          <div>
+            <h1 className="text-4xl md:text-5xl font-bold text-gray-900 dark:text-white">
+              Computer Vision Video Screening
+            </h1>
+            <p className="text-gray-600 dark:text-gray-400 text-lg mt-2">
+              MediaPipe Face Mesh geometry and ViT affective facial analysis. Section 11 verified clinical workflow.
             </p>
-
-            <div className="flex flex-col sm:flex-row gap-4 items-center">
-              <label className="bg-violet-600 hover:bg-violet-700 text-white px-8 py-4 rounded-2xl text-lg font-semibold cursor-pointer shadow-md hover:shadow-lg transition">
-                Choose Video File
-                <input
-                  type="file"
-                  accept="video/*"
-                  onChange={handleFileInput}
-                  className="hidden"
-                />
-              </label>
-
-              <button
-                onClick={() => handleStartAnalysis("clinical_toddler_sample_assessment.mp4")}
-                className="bg-slate-100 hover:bg-slate-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-violet-700 dark:text-violet-300 border border-violet-200 dark:border-gray-700 px-8 py-4 rounded-2xl text-lg font-semibold transition flex items-center gap-2 cursor-pointer"
-              >
-                <Play size={20} className="fill-violet-600 dark:fill-violet-400" />
-                Load Clinical Sample Video
-              </button>
-            </div>
-
-            <p className="text-xs text-gray-400 dark:text-gray-500 mt-6">
-              Supported formats: MP4, WebM, MOV (Max 100MB). Video is processed privately in client evaluation session.
-            </p>
-
           </div>
-        )}
-
-        {/* ================= PIPELINE IN PROGRESS ================= */}
-        {isAnalyzing && (
-          <div className="bg-white dark:bg-gray-900 rounded-3xl p-8 md:p-12 shadow-sm border border-gray-100 dark:border-gray-800 flex flex-col items-center text-center">
-            
-            {/* Simulated CV Tracking Canvas */}
-            <div className="relative w-full max-w-lg aspect-video bg-gray-950 rounded-2xl overflow-hidden mb-8 border-2 border-violet-500 shadow-xl flex items-center justify-center">
-              {/* Silhouette / Face mesh placeholder */}
-              <div className="absolute inset-0 opacity-30 flex items-center justify-center">
-                <div className="w-48 h-64 border border-dashed border-emerald-400 rounded-full flex items-center justify-center">
-                  <div className="w-32 h-16 border border-emerald-400 rounded-full"></div>
-                </div>
-              </div>
-
-              {/* Dynamic Gaze Tracking Crosshairs */}
-              {gazePoints.map((pt, i) => (
-                <div
-                  key={i}
-                  style={{ left: `${pt.x}%`, top: `${pt.y}%` }}
-                  className={`absolute -translate-x-1/2 -translate-y-1/2 rounded-full flex items-center justify-center transition-all duration-300 ${
-                    pt.active 
-                      ? "w-8 h-8 border-2 border-emerald-400 bg-emerald-400/20" 
-                      : "w-6 h-6 border border-amber-400 bg-amber-400/20"
-                  }`}
-                >
-                  <div className={`w-2 h-2 rounded-full ${pt.active ? "bg-emerald-400" : "bg-amber-400"}`} />
-                </div>
-              ))}
-
-              <div className="absolute top-3 left-3 bg-black/70 backdrop-blur px-3 py-1 rounded-md text-xs font-mono text-emerald-400 flex items-center gap-2">
-                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
-                OpenCV + MediaPipe FaceMesh Active
-              </div>
-
-              <div className="absolute bottom-3 right-3 bg-black/70 backdrop-blur px-3 py-1 rounded-md text-xs font-mono text-gray-300">
-                Gaze Vector: [{gazePoints[0]?.x.toFixed(1)}, {gazePoints[0]?.y.toFixed(1)}]
-              </div>
-            </div>
-
-            <h3 className="text-2xl font-bold text-gray-900 dark:text-white mb-2">
-              Analyzing Interaction Session
-            </h3>
-
-            <p className="text-violet-600 dark:text-violet-400 font-semibold mb-6 animate-pulse">
-              {currentStage}
-            </p>
-
-            <div className="w-full max-w-md bg-gray-200 dark:bg-gray-800 rounded-full h-3 mb-4 overflow-hidden">
-              <div
-                className="bg-violet-600 h-3 rounded-full transition-all duration-300"
-                style={{ width: `${analysisProgress}%` }}
-              />
-            </div>
-
-            <span className="text-sm font-semibold text-gray-500 dark:text-gray-400">
-              {analysisProgress}% Processed
+          {isClinician && (
+            <span className="px-4 py-2 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 rounded-xl text-sm font-bold flex items-center gap-2">
+              <Stethoscope size={16} /> Clinician Review Mode
             </span>
+          )}
+        </div>
 
+        {error && (
+          <div role="alert" className="mb-6 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700 dark:border-red-900 dark:bg-red-950/30 dark:text-red-300 flex gap-2">
+            <AlertCircle size={18} className="shrink-0" />
+            <span>{error}</span>
           </div>
         )}
 
-        {/* ================= RESULTS VIEW ================= */}
+        {/* MAIN PANEL */}
+        {!results && (
+          <div className="bg-white dark:bg-gray-900 rounded-3xl p-8 md:p-12 shadow-sm border border-gray-100 dark:border-gray-800">
+            <div className="flex items-center gap-3 mb-6">
+              <ShieldCheck className="text-violet-600" size={28} />
+              <div>
+                <h2 className="text-2xl font-bold text-gray-900 dark:text-white">
+                  {isCaregiver ? "Protected Video Assessment" : "Participant Assessment Review"}
+                </h2>
+                <p className="text-sm text-gray-500 dark:text-gray-400">
+                  {isCaregiver
+                    ? "Caregiver-authorized MediaPipe + ViT video analysis with biometric identity gating."
+                    : "Clinician oversight for assigned participant assessment history and extracted features."}
+                </p>
+              </div>
+            </div>
+
+            {loadingProfiles ? (
+              <p className="text-gray-600 dark:text-gray-300">Loading authorized participant profiles…</p>
+            ) : profiles.length === 0 ? (
+              <p className="rounded-xl bg-amber-50 dark:bg-amber-950/30 p-4 text-amber-900 dark:text-amber-200">
+                {isCaregiver
+                  ? "Create a child profile in the questionnaire section before starting video assessment."
+                  : "No participants are currently assigned to your clinician account."}
+              </p>
+            ) : (
+              <div className="space-y-6">
+                <div>
+                  <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
+                    Select Participant
+                  </label>
+                  <select
+                    value={childId}
+                    onChange={(e) => {
+                      const newId = e.target.value;
+                      setChildId(newId);
+                      mindbloomStorage.setActiveChildId(newId);
+                      setBiometricStatus(null);
+                      setChallenge(null);
+                      setResults(null);
+                      setActiveAssessmentId(null);
+                      setError("");
+                    }}
+                    className="w-full max-w-xl rounded-xl border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 p-3 text-gray-900 dark:text-white"
+                  >
+                    {profiles.map((profile) => (
+                      <option key={profile.id} value={profile.id}>
+                        {profile.name} — {Math.floor(profile.age_months / 12)} years ({profile.sex === "m" ? "Male" : "Female"})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {/* CLINICIAN NOTICE: View-only access */}
+                {!isCaregiver && (
+                  <div className="rounded-2xl border border-blue-200 dark:border-blue-900 bg-blue-50/50 dark:bg-blue-950/20 p-5 space-y-3">
+                    <h3 className="font-bold text-blue-900 dark:text-blue-100 flex items-center gap-2">
+                      <Stethoscope size={18} /> Clinician Oversight Mode
+                    </h3>
+                    <p className="text-sm text-blue-800 dark:text-blue-200">
+                      In accordance with Section 11 security requirements, only the owning caregiver may initiate or record video assessments. Clinicians can review completed video assessments and extracted features for actively assigned participants below.
+                    </p>
+                  </div>
+                )}
+
+                {/* CAREGIVER WORKFLOW */}
+                {isCaregiver && (
+                  <>
+                    {/* Biometrics Enrollment banner if needed */}
+                    {selectedChild && biometricStatus && !biometricStatus.is_enrolled && (
+                      <div className="rounded-2xl border border-violet-200 dark:border-violet-900 p-5 space-y-4">
+                        <h3 className="font-bold text-gray-900 dark:text-white">Optional — Enroll Reference Face Template</h3>
+                        <p className="text-sm text-gray-600 dark:text-gray-400">
+                          Enrolling a reference face template enables automated continuous participant verification during video analysis.
+                        </p>
+                        <input
+                          type="text"
+                          value={caregiverName}
+                          onChange={(e) => setCaregiverName(e.target.value)}
+                          placeholder="Caregiver name"
+                          className="w-full max-w-xl rounded-xl border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 p-3 text-gray-900 dark:text-white"
+                        />
+                        <input
+                          type="file"
+                          accept="image/jpeg,image/png,image/webp"
+                          onChange={(e) => setReferencePhoto(e.target.files?.[0] || null)}
+                          className="block w-full text-sm text-gray-600 dark:text-gray-300"
+                        />
+                        <label className="flex items-start gap-3 text-sm text-gray-700 dark:text-gray-300">
+                          <input
+                            type="checkbox"
+                            checked={caregiverConsent}
+                            onChange={(e) => setCaregiverConsent(e.target.checked)}
+                            className="mt-1"
+                          />
+                          I confirm that I am the caregiver or authorized guardian and consent to storing a protected facial reference template.
+                        </label>
+                        <button
+                          disabled={busy}
+                          onClick={handleEnrollment}
+                          className="rounded-xl bg-violet-600 hover:bg-violet-700 disabled:opacity-50 px-5 py-3 text-white font-semibold"
+                        >
+                          {busy ? "Enrolling…" : "Enroll reference photo"}
+                        </button>
+                      </div>
+                    )}
+
+                    {biometricStatus?.is_enrolled && biometricStatus?.consent_obtained && (
+                      <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/30 p-4 text-sm text-emerald-800 dark:text-emerald-200 flex items-center gap-2">
+                        <CheckCircle2 size={18} /> Biometric reference template enrolled with caregiver consent. Continuous identity gating will be applied.
+                      </div>
+                    )}
+
+                    {/* Mode Toggle: Live Camera Assessment vs Upload */}
+                    <div className="flex gap-2 border-b border-gray-200 dark:border-gray-800 pb-3">
+                      <button
+                        onClick={() => setMode("camera")}
+                        className={`px-4 py-2 rounded-xl text-sm font-semibold transition flex items-center gap-2 ${
+                          mode === "camera"
+                            ? "bg-violet-600 text-white"
+                            : "bg-gray-100 dark:bg-gray-800 text-gray-700 dark:text-gray-300"
+                        }`}
+                      >
+                        <Video size={16} /> Live Webcam Assessment
+                      </button>
+                      <button
+                        onClick={() => setMode("upload")}
+                        className={`px-4 py-2 rounded-xl text-sm font-semibold transition flex items-center gap-2 ${
+                          mode === "upload"
+                            ? "bg-violet-600 text-white"
+                            : "bg-gray-100 dark:bg-gray-800 text-gray-700 dark:text-gray-300"
+                        }`}
+                      >
+                        <Layers size={16} /> Upload Recorded Video
+                      </button>
+                    </div>
+
+                    {/* Mode A: Live Webcam (P6 CombinedVideoAssessmentService) */}
+                    {mode === "camera" && (
+                      <div className="border border-violet-100 dark:border-violet-900/40 bg-violet-50/40 dark:bg-violet-950/20 rounded-2xl p-6 space-y-4">
+                        <h3 className="font-bold text-gray-900 dark:text-white flex items-center gap-2">
+                          <Play size={18} className="text-violet-600" /> Start 15-Second Video Screening
+                        </h3>
+                        <p className="text-sm text-gray-600 dark:text-gray-400">
+                          Initiates the full Section 11 pipeline using camera 0: participant face pre-verification, MediaPipe 47-dimensional landmark analysis, and ViT affective expressivity measurement.
+                        </p>
+                        <div className={previewActive ? "rounded-xl overflow-hidden bg-black border border-violet-200 dark:border-violet-800 max-w-md" : "hidden"}>
+                          <video
+                            ref={videoRef}
+                            autoPlay
+                            playsInline
+                            muted
+                            className="w-full aspect-video object-cover"
+                          />
+                        </div>
+                        {previewNotice && (
+                          <p className="text-xs text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-lg px-3 py-2">
+                            {previewNotice}
+                          </p>
+                        )}
+                        <button
+                          disabled={busy}
+                          onClick={() => handleStartLiveAssessment(null)}
+                          className="rounded-xl bg-violet-600 hover:bg-violet-700 disabled:opacity-50 px-6 py-3 text-white font-bold flex items-center gap-2 shadow-sm text-base transition"
+                        >
+                          {busy ? (
+                            <>
+                              <Loader2 size={18} className="animate-spin" />
+                              Recording & Processing Video (15s)…
+                            </>
+                          ) : (
+                            <>
+                              <Video size={18} />
+                              Initiate Video Assessment
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Mode B: Legacy Upload with Liveness Challenge */}
+                    {mode === "upload" && (
+                      <div className="border border-gray-200 dark:border-gray-800 rounded-2xl p-6 space-y-4">
+                        <h3 className="font-bold text-gray-900 dark:text-white">Recorded Video Upload</h3>
+                        {!challenge ? (
+                          <button
+                            disabled={busy}
+                            onClick={handleChallenge}
+                            className="rounded-xl bg-violet-600 hover:bg-violet-700 disabled:opacity-50 px-5 py-3 text-white font-semibold"
+                          >
+                            {busy ? "Preparing challenge…" : "Generate liveness instruction"}
+                          </button>
+                        ) : (
+                          <div className="rounded-xl border border-violet-200 dark:border-violet-900 bg-violet-50 dark:bg-violet-950/30 p-4">
+                            <p className="text-xs uppercase tracking-wide font-bold text-violet-700 dark:text-violet-300 mb-2">
+                              Record this action near the beginning of the video
+                            </p>
+                            <p className="text-lg font-bold text-violet-900 dark:text-violet-100">
+                              {CHALLENGE_INSTRUCTIONS[challenge.action] || challenge.action}
+                            </p>
+                            <p className="text-xs text-violet-800 dark:text-violet-300 mt-2">
+                              Keep only the selected child in frame. Expires after five minutes.
+                            </p>
+                            <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mt-4 mb-2">
+                              Choose recorded video file (MP4, MOV, AVI, MKV or WebM; max 100 MB)
+                            </label>
+                            <input
+                              type="file"
+                              accept="video/mp4,video/quicktime,video/x-msvideo,video/x-matroska,video/webm"
+                              onChange={(e) => setVideoFile(e.target.files?.[0] || null)}
+                              className="block w-full text-sm text-gray-700 dark:text-gray-300"
+                            />
+                            {videoFile && <p className="text-sm text-gray-600 dark:text-gray-300 mt-2">Selected: {videoFile.name}</p>}
+                            <button
+                              disabled={busy || !videoFile}
+                              onClick={handleAnalysis}
+                              className="mt-4 rounded-xl bg-violet-600 hover:bg-violet-700 disabled:opacity-50 px-5 py-3 text-white font-semibold flex items-center gap-2"
+                            >
+                              {busy ? (
+                                <>
+                                  <Loader2 size={18} className="animate-spin" /> Processing video…
+                                </>
+                              ) : (
+                                <>
+                                  <Video size={18} /> Analyze uploaded video
+                                </>
+                              )}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </>
+                )}
+
+                {/* PARTICIPANT'S RECENT ASSESSMENTS LIST (Available to Caregivers & Clinicians) */}
+                <div className="border-t border-gray-100 dark:border-gray-800 pt-6">
+                  <div className="flex justify-between items-center mb-3">
+                    <h3 className="text-lg font-bold text-gray-900 dark:text-white flex items-center gap-2">
+                      <Clock size={18} /> Assessment History for {selectedChild?.name || "Participant"}
+                    </h3>
+                    <button
+                      onClick={() => refreshAssessments(childId)}
+                      className="text-xs text-violet-600 hover:underline flex items-center gap-1"
+                    >
+                      <RefreshCw size={12} /> Refresh
+                    </button>
+                  </div>
+
+                  {loadingAssessments ? (
+                    <p className="text-sm text-gray-500">Loading assessment history…</p>
+                  ) : assessmentsList.length === 0 ? (
+                    <p className="text-sm text-gray-500 bg-gray-50 dark:bg-gray-800/40 p-3 rounded-xl">
+                      No video assessments recorded yet for this participant.
+                    </p>
+                  ) : (
+                    <div className="space-y-2">
+                      {assessmentsList.slice(0, 5).map((asm) => (
+                        <div
+                          key={asm.assessment_id}
+                          className="flex items-center justify-between p-3.5 rounded-xl border border-gray-200 dark:border-gray-800 bg-slate-50/50 dark:bg-gray-800/50 hover:bg-violet-50/40 dark:hover:bg-violet-950/20 transition text-sm"
+                        >
+                          <div>
+                            <span className="font-mono text-xs font-semibold text-gray-600 dark:text-gray-400 block">
+                              ID: {asm.assessment_id}
+                            </span>
+                            <span className="text-xs text-gray-500">
+                              Created: {asm.created_at ? new Date(asm.created_at).toLocaleString() : "—"} · Attempts: {asm.attempts_count}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-3">
+                            <span
+                              className={`px-2.5 py-1 rounded-full text-xs font-bold ${
+                                asm.status === "VIDEO_COMPLETED"
+                                  ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
+                                  : asm.status === "FAILED"
+                                  ? "bg-red-100 text-red-800 dark:bg-red-950/60 dark:text-red-300"
+                                  : "bg-blue-100 text-blue-800 dark:bg-blue-950/60 dark:text-blue-300"
+                              }`}
+                            >
+                              {asm.status}
+                            </span>
+                            <button
+                              onClick={() => handleViewAssessmentResult(asm.assessment_id)}
+                              className="px-3 py-1.5 bg-violet-600 hover:bg-violet-700 text-white rounded-lg text-xs font-semibold transition"
+                            >
+                              View Results
+                            </button>
+                            {isCaregiver && asm.status === "FAILED" && (
+                              <button
+                                onClick={() => handleStartLiveAssessment(asm.assessment_id)}
+                                className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-semibold transition flex items-center gap-1"
+                              >
+                                <RotateCcw size={12} /> Retry
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* RESULTS PANEL */}
         {results && (
           <div className="bg-white dark:bg-gray-900 rounded-3xl p-8 md:p-12 shadow-sm border border-gray-100 dark:border-gray-800">
-            
             <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 mb-8 pb-6 border-b border-gray-100 dark:border-gray-800">
               <div>
-                <span className="text-xs uppercase font-bold tracking-wider text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5 mb-1">
-                  <CheckCircle2 size={16} />
-                  Computer Vision Analysis Completed
+                <span className="text-xs uppercase font-bold tracking-wider text-violet-600 dark:text-violet-400 flex items-center gap-1.5 mb-1">
+                  <CheckCircle2 size={16} /> Backend Response Received
                 </span>
                 <h2 className="text-3xl font-extrabold text-gray-900 dark:text-white">
                   Video Screening Assessment
                 </h2>
-                <span className="text-sm text-gray-500 dark:text-gray-400">
-                  Source: {results.videoName}
-                </span>
+                <div className="text-sm text-gray-500 dark:text-gray-400 flex gap-3 mt-1">
+                  <span>Source: {results.videoName}</span>
+                  {results.assessment_id && <span>Assessment: <span className="font-mono">{results.assessment_id}</span></span>}
+                  {results.attempt_number && <span>Attempt #{results.attempt_number}</span>}
+                </div>
               </div>
-
               <div className="flex gap-3">
                 <button
-                  onClick={() => handleStartAnalysis(results.videoName)}
-                  className="px-5 py-2.5 bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 rounded-xl font-medium transition flex items-center gap-2 cursor-pointer text-sm"
+                  onClick={resetAssessment}
+                  className="px-5 py-2.5 bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 rounded-xl font-medium transition flex items-center gap-2 text-sm"
                 >
-                  <RotateCcw size={16} />
-                  Re-analyze
+                  <RotateCcw size={16} /> Close &amp; Back
+                </button>
+                {isCaregiver && results.status === "FAILED" && (
+                  <button
+                    onClick={() => handleStartLiveAssessment(activeAssessmentId || results.assessment_id)}
+                    className="px-5 py-2.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl font-bold transition flex items-center gap-2 text-sm shadow-sm"
+                  >
+                    <RotateCcw size={16} /> Retry Assessment
+                  </button>
+                )}
+                <button
+                  onClick={() => {
+                    const asmId = activeAssessmentId || results?.assessment_id;
+                    const params = new URLSearchParams();
+                    if (childId) params.set("participantId", childId);
+                    if (asmId) params.set("assessmentId", asmId);
+                    navigate(`/therapy?${params.toString()}`);
+                  }}
+                  className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-bold transition flex items-center gap-2 shadow-sm text-sm"
+                >
+                  <Gamepad2 size={16} /> Therapy Activities <ArrowRight size={16} />
                 </button>
                 <button
-                  onClick={() => navigate("/reports")}
-                  className="px-6 py-2.5 bg-violet-600 hover:bg-violet-700 text-white rounded-xl font-bold transition flex items-center gap-2 cursor-pointer shadow-md text-sm"
+                  onClick={() => {
+                    const asmId = activeAssessmentId || results?.assessment_id;
+                    const params = new URLSearchParams();
+                    if (childId) params.set("participantId", childId);
+                    if (asmId) params.set("assessmentId", asmId);
+                    navigate(`/reports?${params.toString()}`);
+                  }}
+                  className="px-6 py-2.5 bg-violet-600 hover:bg-violet-700 text-white rounded-xl font-bold transition flex items-center gap-2 shadow-md text-sm"
                 >
-                  <FileCheck size={16} />
-                  View Full Report
-                  <ArrowRight size={16} />
+                  <FileCheck size={16} /> View Clinical Report <ArrowRight size={16} />
                 </button>
               </div>
             </div>
 
-            {/* Metrics Grid */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6 mb-8">
-              
-              <div className="bg-slate-50 dark:bg-gray-800/60 p-6 rounded-2xl border border-gray-100 dark:border-gray-700">
-                <Eye className="w-10 h-10 text-blue-500 mb-3" />
-                <span className="text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider block mb-1">
-                  Eye Contact Consistency
-                </span>
-                <span className="text-4xl font-black text-blue-600 dark:text-blue-400">
-                  {results.eyeContactScore}%
-                </span>
-                <p className="text-xs text-gray-500 dark:text-gray-400 mt-2">
-                  Temporal fixation on parent/therapist face target.
-                </p>
-              </div>
-
-              <div className="bg-slate-50 dark:bg-gray-800/60 p-6 rounded-2xl border border-gray-100 dark:border-gray-700">
-                <Activity className="w-10 h-10 text-emerald-500 mb-3" />
-                <span className="text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider block mb-1">
-                  Joint Attention Latency
-                </span>
-                <span className="text-4xl font-black text-emerald-600 dark:text-emerald-400">
-                  {results.jointAttentionLatency}s
-                </span>
-                <p className="text-xs text-gray-500 dark:text-gray-400 mt-2">
-                  Average time taken to orient toward pointed object.
-                </p>
-              </div>
-
-              <div className="bg-slate-50 dark:bg-gray-800/60 p-6 rounded-2xl border border-gray-100 dark:border-gray-700">
-                <Brain className="w-10 h-10 text-violet-600 mb-3" />
-                <span className="text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider block mb-1">
-                  Attention Consistency
-                </span>
-                <span className="text-4xl font-black text-violet-600 dark:text-violet-400">
-                  {results.attentionConsistency}%
-                </span>
-                <p className="text-xs text-gray-500 dark:text-gray-400 mt-2">
-                  LSTM temporal continuity score during task.
-                </p>
-              </div>
-
-              <div className="bg-slate-50 dark:bg-gray-800/60 p-6 rounded-2xl border border-gray-100 dark:border-gray-700">
-                <Layers className="w-10 h-10 text-pink-500 mb-3" />
-                <span className="text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider block mb-1">
-                  Affective Expression
-                </span>
-                <span className="text-2xl font-bold text-gray-800 dark:text-white">
-                  Stable
-                </span>
-                <p className="text-xs text-gray-500 dark:text-gray-400 mt-2">
-                  Facial micro-expression variability within typical bounds.
-                </p>
-              </div>
-
-            </div>
-
-            <div className="bg-violet-50 dark:bg-violet-950/30 rounded-2xl p-6 border border-violet-100 dark:border-violet-900/40 flex flex-col sm:flex-row items-center justify-between gap-4">
-              <div className="flex items-center gap-4">
-                <Sparkles className="text-violet-600 dark:text-violet-400 w-8 h-8 shrink-0" />
-                <p className="text-sm text-violet-900 dark:text-violet-200 leading-relaxed">
-                  Video screening results have been synchronized into MindBloom's Multimodal Fusion model. Combine with Questionnaire and Therapy activity records for a comprehensive clinical assessment.
-                </p>
-              </div>
-              <button
-                onClick={() => navigate("/reports")}
-                className="whitespace-nowrap px-6 py-3 bg-violet-600 hover:bg-violet-700 text-white rounded-xl font-bold text-sm shadow transition"
+            {/* Status Banner */}
+            <div
+              className={`rounded-2xl p-6 mb-8 border ${
+                results.status === "FAILED" || results.status === "error"
+                  ? "border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30"
+                  : "border-violet-200 dark:border-violet-900 bg-violet-50 dark:bg-violet-950/30"
+              }`}
+            >
+              <p
+                className={`text-xs uppercase font-bold tracking-wide mb-2 ${
+                  results.status === "FAILED" || results.status === "error"
+                    ? "text-red-700 dark:text-red-300"
+                    : "text-violet-700 dark:text-violet-300"
+                }`}
               >
-                Open Multimodal Report
-              </button>
+                Processing Status
+              </p>
+              <p
+                className={`text-xl font-bold ${
+                  results.status === "FAILED" || results.status === "error"
+                    ? "text-red-950 dark:text-red-100"
+                    : "text-violet-950 dark:text-violet-100"
+                }`}
+              >
+                {STATUS_LABELS[results.status] || results.status}
+              </p>
+              {results.detail && (
+                <p className="text-sm text-gray-700 dark:text-gray-300 mt-2">{results.detail}</p>
+              )}
+              {results.recovery_guidance && (
+                <p className="text-sm font-semibold text-gray-800 dark:text-gray-200 mt-2">
+                  Guidance: {results.recovery_guidance}
+                </p>
+              )}
             </div>
 
+            {/* Core Metrics */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5 mb-8">
+              <Metric
+                icon={<Activity className="w-8 h-8 text-emerald-500" />}
+                label="Valid frame ratio"
+                value={results.valid_frame_ratio == null ? "—" : `${(results.valid_frame_ratio * 100).toFixed(1)}%`}
+              />
+              <Metric
+                icon={<Layers className="w-8 h-8 text-violet-500" />}
+                label="Extracted features"
+                value={results.feature_count ?? "--"}
+              />
+              <Metric
+                icon={<ShieldCheck className="w-8 h-8 text-blue-500" />}
+                label="Participant verification"
+                value={results.verification_status === "not_enforced" || !results.verification_status ? "Not enforced" : results.verification_status}
+              />
+              <Metric
+                icon={<Eye className="w-8 h-8 text-pink-500" />}
+                label="Video classifier"
+                value={results.video_score == null ? "Unavailable" : `${(results.video_score * 100).toFixed(1)}%`}
+              />
+              <Metric
+                icon={<Activity className="w-8 h-8 text-sky-500" />}
+                label="DeepFace success ratio"
+                value={
+                  typeof results.deepface_success_ratio === "number" && Number.isFinite(results.deepface_success_ratio)
+                    ? `${(results.deepface_success_ratio * 100).toFixed(1)}%`
+                    : "—"
+                }
+              />
+            </div>
+
+            {/* Honest Scientific / Clinical Transparency Notice (Case C) */}
+            {results.video_score == null && results.feature_count > 0 && (
+              <div className="rounded-xl border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/30 p-4 text-sm text-amber-900 dark:text-amber-200 mb-6">
+                <span className="font-bold">Clinical Transparency Notice:</span> MindBloom successfully extracted 47 behavioural features. The original production video classifier (video_model.pkl) is unavailable in this environment, so no official video screening score was computed. A separate AutismBD 4-feature experimental research estimate is displayed below and is not used in the official screening score.
+              </div>
+            )}
+            {results.video_score != null && (
+              <div className="rounded-xl border border-blue-200 dark:border-blue-900 bg-blue-50 dark:bg-blue-950/30 p-4 text-sm text-blue-900 dark:text-blue-200 mb-6">
+                <span className="font-bold">AI Screening Aid Notice:</span> The active 47-feature video classifier prediction must not be used as a clinical diagnosis.
+              </div>
+            )}
+
+            {/* MediaPipe & ViT Affective Summaries */}
+            {(results.mediapipe || results.vit) && (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-8">
+                {/* MediaPipe Summary */}
+                <div className="bg-slate-50 dark:bg-gray-800/60 p-6 rounded-2xl border border-gray-100 dark:border-gray-700">
+                  <h4 className="text-sm font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400 mb-4 flex items-center gap-2">
+                    <Activity size={16} className="text-emerald-500" /> MediaPipe Behavioral Measurements
+                  </h4>
+                  <dl className="space-y-2 text-sm">
+                    <div className="flex justify-between">
+                      <dt className="text-gray-600 dark:text-gray-400">Horizontal Gaze Mean:</dt>
+                      <dd className="font-semibold text-gray-900 dark:text-white">
+                        {results.mediapipe?.gaze_horizontal_mean != null ? results.mediapipe.gaze_horizontal_mean : "—"}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between">
+                      <dt className="text-gray-600 dark:text-gray-400">Blink Rate per Minute:</dt>
+                      <dd className="font-semibold text-gray-900 dark:text-white">
+                        {results.mediapipe?.blink_rate_per_min != null ? results.mediapipe.blink_rate_per_min : "—"}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between">
+                      <dt className="text-gray-600 dark:text-gray-400">Head Movement Magnitude:</dt>
+                      <dd className="font-semibold text-gray-900 dark:text-white">
+                        {results.mediapipe?.head_movement_magnitude_mean != null ? results.mediapipe.head_movement_magnitude_mean : "—"}
+                      </dd>
+                    </div>
+                  </dl>
+                </div>
+
+                {/* ViT Affective Emotion Summary */}
+                <div className="bg-slate-50 dark:bg-gray-800/60 p-6 rounded-2xl border border-gray-100 dark:border-gray-700">
+                  <h4 className="text-sm font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400 mb-4 flex items-center gap-2">
+                    <Brain size={16} className="text-violet-500" /> ViT Affective Expressivity
+                  </h4>
+                  <dl className="space-y-2 text-sm">
+                    <div className="flex justify-between">
+                      <dt className="text-gray-600 dark:text-gray-400">Dominant Affect:</dt>
+                      <dd className="font-semibold capitalize text-gray-900 dark:text-white">
+                        {results.vit?.dominant_emotion || "neutral"}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between">
+                      <dt className="text-gray-600 dark:text-gray-400">Affect Interpretation:</dt>
+                      <dd className="font-semibold text-gray-900 dark:text-white text-right">
+                        {results.vit?.interpretation || "Affective expressivity recorded."}
+                      </dd>
+                    </div>
+                  </dl>
+                  <p className="text-xs text-gray-500 dark:text-gray-400 mt-3 italic">
+                    Automated facial expression estimates only — not a clinical finding.
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {/* Separate Experimental Research Estimate Card (AutismBD 4-Feature SVM) */}
+            {results.experimental_video_prediction && (
+              <div className="rounded-2xl border border-indigo-200 dark:border-indigo-900/50 bg-indigo-50/50 dark:bg-indigo-950/20 p-5 mb-8">
+                <h4 className="text-sm font-bold text-indigo-950 dark:text-indigo-200 mb-2">
+                  Experimental Research Estimate (AutismBD 4-Feature SVM)
+                </h4>
+                {results.experimental_video_prediction.available ? (
+                  <div className="space-y-2 text-sm">
+                    <div className="flex flex-wrap gap-6">
+                      <span>
+                        <span className="text-gray-600 dark:text-gray-400">Experimental Score: </span>
+                        <strong className="text-indigo-900 dark:text-indigo-100">
+                          {typeof results.experimental_video_prediction.experimental_score === "number"
+                            ? `${(results.experimental_video_prediction.experimental_score * 100).toFixed(1)}%`
+                            : "—"}
+                        </strong>
+                      </span>
+                      <span>
+                        <span className="text-gray-600 dark:text-gray-400">Predicted Class: </span>
+                        <strong className="text-indigo-900 dark:text-indigo-100">
+                          {results.experimental_video_prediction.predicted_class === 1
+                            ? "Model predicted Class 1"
+                            : "Model predicted Class 0"}
+                        </strong>
+                      </span>
+                    </div>
+                    <p className="text-xs font-semibold text-amber-800 dark:text-amber-300">
+                      {results.experimental_video_prediction.disclaimer ||
+                        "Experimental research estimate only — not a clinical diagnosis."}
+                    </p>
+                  </div>
+                ) : (
+                  <p className="text-sm text-gray-600 dark:text-gray-400">
+                    Experimental estimate unavailable.
+                  </p>
+                )}
+              </div>
+            )}
+
+            {/* Separate Experimental 47-Feature Synthetic Model Prediction Card (only when active model is unavailable) */}
+            {results.video_score == null && results.experimental_synthetic_47_prediction && (
+              <div className="rounded-2xl border border-teal-200 dark:border-teal-900/50 bg-teal-50/50 dark:bg-teal-950/20 p-5 mb-8">
+                <h4 className="text-sm font-bold text-teal-950 dark:text-teal-200 mb-2">
+                  Experimental 47-Feature Model Prediction
+                </h4>
+                {results.experimental_synthetic_47_prediction.available ? (
+                  <div className="space-y-2 text-sm">
+                    <div className="flex flex-wrap gap-6">
+                      <span>
+                        <span className="text-gray-600 dark:text-gray-400">Prediction Score: </span>
+                        <strong className="text-teal-900 dark:text-teal-100">
+                          {typeof results.experimental_synthetic_47_prediction.experimental_score === "number"
+                            ? `${(results.experimental_synthetic_47_prediction.experimental_score * 100).toFixed(1)}%`
+                            : "—"}
+                        </strong>
+                      </span>
+                      <span>
+                        <span className="text-gray-600 dark:text-gray-400">Predicted Class: </span>
+                        <strong className="text-teal-900 dark:text-teal-100">
+                          {results.experimental_synthetic_47_prediction.predicted_class === 1
+                            ? "Class 1"
+                            : "Class 0"}
+                        </strong>
+                      </span>
+                    </div>
+                    <p className="text-xs font-semibold text-amber-800 dark:text-amber-300">
+                      {results.experimental_synthetic_47_prediction.disclaimer ||
+                        "Experimental synthetic-data model prediction — for demonstration only, not a clinical diagnosis."}
+                    </p>
+                  </div>
+                ) : (
+                  <p className="text-sm text-gray-600 dark:text-gray-400">
+                    Experimental 47-feature synthetic model unavailable.
+                  </p>
+                )}
+              </div>
+            )}
+
+            <p className="text-xs text-gray-500 dark:text-gray-400">
+              Experimental feature extraction only; not a diagnostic tool.
+            </p>
           </div>
         )}
 
-        {/* Feature Cards Below */}
+        {/* Informative Feature Cards */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-8 mt-12">
-
-          <div className="bg-white dark:bg-gray-900 p-8 rounded-3xl shadow-sm border border-gray-100 dark:border-gray-800">
-            <Eye className="w-12 h-12 text-blue-500 mb-5" />
-            <h3 className="text-2xl font-bold mb-3 text-gray-900 dark:text-white">
-              Eye Gaze Tracking
-            </h3>
-            <p className="text-gray-600 dark:text-gray-400 text-sm leading-relaxed">
-              Detects ocular fixation consistency, gaze shift latency, and joint visual attention during interpersonal play.
-            </p>
-          </div>
-
-          <div className="bg-white dark:bg-gray-900 p-8 rounded-3xl shadow-sm border border-gray-100 dark:border-gray-800">
-            <Brain className="w-12 h-12 text-violet-600 mb-5" />
-            <h3 className="text-2xl font-bold mb-3 text-gray-900 dark:text-white">
-              Behavioral Analysis
-            </h3>
-            <p className="text-gray-600 dark:text-gray-400 text-sm leading-relaxed">
-              AI evaluates engagement stability, head orientation variability, and emotional reciprocation indicators.
-            </p>
-          </div>
-
-          <div className="bg-white dark:bg-gray-900 p-8 rounded-3xl shadow-sm border border-gray-100 dark:border-gray-800">
-            <Video className="w-12 h-12 text-pink-500 mb-5" />
-            <h3 className="text-2xl font-bold mb-3 text-gray-900 dark:text-white">
-              Video Processing
-            </h3>
-            <p className="text-gray-600 dark:text-gray-400 text-sm leading-relaxed">
-              Processes uploaded sessions frame-by-frame with zero latency using client-accelerated computer vision pipelines.
-            </p>
-          </div>
-
+          <FeatureCard
+            icon={<Eye className="w-12 h-12 text-blue-500 mb-5" />}
+            title="Facial Landmark Processing"
+            text="MediaPipe Face Mesh extracts geometric facial measurements and continuous gaze-related features."
+          />
+          <FeatureCard
+            icon={<Brain className="w-12 h-12 text-violet-600 mb-5" />}
+            title="Behavioural Feature Extraction"
+            text="The backend aggregates temporal measurements into a standardized 47-dimensional behavioral feature vector."
+          />
+          <FeatureCard
+            icon={<Video className="w-12 h-12 text-pink-500 mb-5" />}
+            title="Verified Video Processing"
+            text="Participant verification and session-quality checks run before a result is returned."
+          />
         </div>
-
       </div>
+    </div>
+  );
+}
 
+function Metric({ icon, label, value }) {
+  return (
+    <div className="bg-slate-50 dark:bg-gray-800/60 p-5 rounded-2xl border border-gray-100 dark:border-gray-700">
+      {icon}
+      <span className="text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider block mt-3 mb-1">
+        {label}
+      </span>
+      <span className="text-2xl font-black text-gray-800 dark:text-white break-words">
+        {value}
+      </span>
+    </div>
+  );
+}
+
+function FeatureCard({ icon, title, text }) {
+  return (
+    <div className="bg-white dark:bg-gray-900 p-8 rounded-3xl shadow-sm border border-gray-100 dark:border-gray-800">
+      {icon}
+      <h3 className="text-2xl font-bold mb-3 text-gray-900 dark:text-white">{title}</h3>
+      <p className="text-gray-600 dark:text-gray-400 text-sm leading-relaxed">{text}</p>
     </div>
   );
 }

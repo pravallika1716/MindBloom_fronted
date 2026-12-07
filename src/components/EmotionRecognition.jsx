@@ -1,16 +1,19 @@
-import React, { useState, useEffect } from "react";
+import { useState, useRef } from "react";
 import { 
   ArrowLeft, 
   RotateCcw, 
   Volume2, 
-  Sparkles, 
   Heart, 
   Check, 
   Terminal,
   ChevronDown,
-  ChevronUp
+  ChevronUp,
+  ShieldCheck,
+  TrendingUp,
+  Zap
 } from "lucide-react";
 import { mindbloomStorage } from "../utils/mindbloomStorage";
+import { startGameSession, recordGameEvent, completeGameSession } from "../services/api";
 
 // High-contrast, friendly SVG illustrated emotions
 const EMOTIONS = [
@@ -117,7 +120,14 @@ const speakWord = (text) => {
   }
 };
 
-export default function EmotionRecognition({ onClose }) {
+const getNow = () => Date.now();
+const getRandomIndex = (len) => Math.floor(Math.random() * len);
+const shuffleEmotions = (list) => [...list].sort(() => Math.random() - 0.5);
+
+export default function EmotionRecognition({ onClose, participant, participantId, onSessionCompleted, assessmentId }) {
+  const activeParticipantId = participantId || participant?.id || participant?.child_id;
+  const participantName = participant?.name || "Participant";
+
   const [gameState, setGameState] = useState("START"); // START, PLAY, COMPLETE
   const [roundNumber, setRoundNumber] = useState(1);
   const totalRounds = 8;
@@ -137,79 +147,164 @@ export default function EmotionRecognition({ onClose }) {
   const [feedback, setFeedback] = useState({ text: "Tap the face that matches the feeling!", type: "info" });
   const [showTelemetry, setShowTelemetry] = useState(false);
 
-  const initRound = (rnd) => {
+  // Backend Integration state
+  const [backendSessionId, setBackendSessionId] = useState(null);
+  const [backendAnalysis, setBackendAnalysis] = useState(null);
+  const [backendError, setBackendError] = useState("");
+  const [isSyncing, setIsSyncing] = useState(false);
+  const sessionCompletedRef = useRef(false);
+  const idempotencyKeyRef = useRef(null);
+
+  const sendEvent = async (eventType, eventData, latencyMs) => {
+    if (!backendSessionId) return;
+    try {
+      await recordGameEvent(backendSessionId, {
+        event_type: eventType,
+        event_data: eventData,
+        latency_ms: latencyMs,
+      });
+    } catch (err) {
+      console.warn(`[EmotionRecognition] Failed to record event ${eventType}:`, err);
+    }
+  };
+
+  const handleInitRound = async (rnd) => {
     // Pick random target emotion
-    const targetIdx = Math.floor(Math.random() * EMOTIONS.length);
+    const targetIdx = getRandomIndex(EMOTIONS.length);
     const target = EMOTIONS[targetIdx];
     setTargetEmotion(target);
 
     // Shuffle all 4 emotions
-    const shuffled = [...EMOTIONS].sort(() => Math.random() - 0.5);
+    const shuffled = shuffleEmotions(EMOTIONS);
     setChoices(shuffled);
     setWrongIndices([]);
     setIsLocked(false);
     setFeedback({ text: `Find the ${target.name} face!`, type: "info" });
-    setRoundStartTime(Date.now());
+    setRoundStartTime(getNow());
+
+    sendEvent("ROUND_START", { round: rnd, target_emotion: target.name });
   };
 
-  const handleStart = () => {
+  const handleStart = async () => {
+    sessionCompletedRef.current = false;
+    setBackendAnalysis(null);
+    setBackendError("");
+
     setCorrectCount(0);
     setWrongAttempts(0);
     setTotalAttempts(0);
     setLatencies([]);
     setRoundNumber(1);
-    setSessionStartTime(Date.now());
+    const startMs = getNow();
+    setSessionStartTime(startMs);
     setGameState("PLAY");
-    initRound(1);
-  };
+    handleInitRound(1);
 
-  const handleChoiceClick = (emotion, index) => {
-    if (isLocked || wrongIndices.includes(index)) return;
-
-    setTotalAttempts(prev => prev + 1);
-
-    if (emotion.id === targetEmotion.id) {
-      // Correct!
-      const elapsed = (Date.now() - roundStartTime) / 1000;
-      setLatencies(prev => [...prev, elapsed]);
-      setCorrectCount(prev => prev + 1);
-      setIsLocked(true);
-      setFeedback({ text: `Great job! That's ${targetEmotion.name}! 🌟`, type: "success" });
-
-      setTimeout(() => {
-        if (roundNumber >= totalRounds) {
-          finishGame(correctCount + 1, wrongAttempts, [...latencies, elapsed]);
-        } else {
-          setRoundNumber(prev => {
-            const next = prev + 1;
-            initRound(next);
-            return next;
-          });
+    if (activeParticipantId) {
+      const idempKey = `er_${activeParticipantId}_${startMs}`;
+      idempotencyKeyRef.current = idempKey;
+      try {
+        const started = await startGameSession(activeParticipantId, "emotion-recognition", {
+          idempotency_key: idempKey,
+          assessment_id: assessmentId || mindbloomStorage.getActiveAssessmentId() || undefined,
+        });
+        if (started?.session_id) {
+          setBackendSessionId(started.session_id);
         }
-      }, 1200);
-    } else {
-      // Try again
-      setWrongAttempts(prev => prev + 1);
-      setWrongIndices(prev => [...prev, index]);
-      setFeedback({ text: "Let's try again! Look at the smile or eyes 😊", type: "warning" });
+      } catch (err) {
+        console.warn("[EmotionRecognition] Backend session start warning:", err);
+        setBackendError(err.message || "Working in local mode");
+      }
     }
   };
 
-  const finishGame = (finalCorrect, finalWrong, finalLatencies) => {
+  const finishGame = async (finalCorrect, finalWrong, finalLatencies) => {
+    if (sessionCompletedRef.current) return;
+    sessionCompletedRef.current = true;
     setGameState("COMPLETE");
+
     const totalActions = finalCorrect + finalWrong;
     const accuracy = totalActions > 0 ? (finalCorrect / totalActions) * 100 : 100;
-    const duration = Math.round((Date.now() - sessionStartTime) / 1000);
+    const duration = Math.round((getNow() - sessionStartTime) / 1000);
+    const avgReactionMs = finalLatencies.length > 0
+      ? Math.round((finalLatencies.reduce((a, b) => a + b, 0) / finalLatencies.length) * 1000)
+      : 1200;
 
+    // 1. Local fallback storage
     mindbloomStorage.saveTherapySession({
       game_name: "Emotion Recognition",
       level: "Social Expressions (8 Rounds)",
+      child_id: activeParticipantId || "child_dev_123",
       correct_matches: finalCorrect,
       wrong_attempts: finalWrong,
       total_attempts: totalActions,
       accuracy: parseFloat(accuracy.toFixed(1)),
-      completion_time: duration
+      completion_time: duration,
+      is_synced: !!backendSessionId,
     });
+
+    // 2. Authoritative backend completion
+    if (backendSessionId) {
+      setIsSyncing(true);
+      try {
+        const res = await completeGameSession(backendSessionId, {
+          accuracy: parseFloat(accuracy.toFixed(1)),
+          completion_time_sec: duration,
+          reaction_time_ms: avgReactionMs,
+          completion_rate: 1.0,
+          total_attempts: totalActions,
+          correct_matches: finalCorrect,
+          wrong_attempts: finalWrong,
+        });
+        if (res?.analysis) {
+          setBackendAnalysis(res.analysis);
+        }
+        if (onSessionCompleted) {
+          onSessionCompleted(res);
+        }
+      } catch (err) {
+        console.warn("[EmotionRecognition] Backend completion submission error:", err);
+        setBackendError(err.message || "Failed to submit final metrics to backend");
+      } finally {
+        setIsSyncing(false);
+      }
+    }
+  };
+
+  const handleChoiceClick = async (emotion, index) => {
+    if (isLocked || wrongIndices.includes(index)) return;
+
+    const newAttempts = totalAttempts + 1;
+    setTotalAttempts(newAttempts);
+
+    if (emotion.id === targetEmotion.id) {
+      // Correct!
+      const elapsed = (getNow() - roundStartTime) / 1000;
+      const updatedLatencies = [...latencies, elapsed];
+      setLatencies(updatedLatencies);
+      const newCorrect = correctCount + 1;
+      setCorrectCount(newCorrect);
+      setIsLocked(true);
+      sendEvent("EMOTION_CORRECT", { round: roundNumber, emotion: emotion.id }, Math.round(elapsed * 1000));
+      setFeedback({ text: `Great job! That's ${targetEmotion.name}! 🌟`, type: "success" });
+
+      setTimeout(() => {
+        if (roundNumber >= totalRounds) {
+          finishGame(newCorrect, wrongAttempts, updatedLatencies);
+        } else {
+          const next = roundNumber + 1;
+          setRoundNumber(next);
+          handleInitRound(next);
+        }
+      }, 1200);
+    } else {
+      // Try again
+      const newWrong = wrongAttempts + 1;
+      setWrongAttempts(newWrong);
+      setWrongIndices(prev => [...prev, index]);
+      sendEvent("EMOTION_WRONG", { round: roundNumber, selected: emotion.id, expected: targetEmotion.id });
+      setFeedback({ text: "Let's try again! Look at the smile or eyes 😊", type: "warning" });
+    }
   };
 
   const accuracyPercent = totalAttempts > 0 
@@ -364,7 +459,7 @@ export default function EmotionRecognition({ onClose }) {
               Emotion Activity Complete!
             </h2>
             <p className="text-gray-500 dark:text-gray-400 mb-8 max-w-md text-base">
-              You recognized all the facial expressions and emotions wonderfully!
+              {participantName ? `Completed for ${participantName}! Great social and emotion recognition.` : "You recognized all the facial expressions and emotions wonderfully!"}
             </p>
 
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 w-full max-w-2xl mb-8">
@@ -386,6 +481,47 @@ export default function EmotionRecognition({ onClose }) {
               </div>
             </div>
 
+            {/* Backend Clinical Verification Analysis Card */}
+            {backendAnalysis ? (
+              <div className="w-full max-w-2xl my-4 p-4 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-left">
+                <div className="flex items-center gap-2 text-emerald-800 dark:text-emerald-300 font-semibold mb-2">
+                  <ShieldCheck size={20} className="text-emerald-600 dark:text-emerald-400" />
+                  <span>Clinical Record Synchronized</span>
+                </div>
+                <p className="text-sm text-emerald-700 dark:text-emerald-300 font-medium mb-3">
+                  Status: <span className="font-bold">{backendAnalysis.status}</span>
+                </p>
+                <div className="grid grid-cols-2 gap-3 text-xs text-gray-700 dark:text-gray-300">
+                  <div className="bg-white/80 dark:bg-gray-900/60 p-2.5 rounded-xl border border-emerald-100 dark:border-emerald-900/50 flex items-center gap-2">
+                    <TrendingUp size={16} className="text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    <div>
+                      <div className="text-gray-500 dark:text-gray-400">Accuracy Trend</div>
+                      <div className="font-bold text-sm text-gray-900 dark:text-white">
+                        {backendAnalysis.accuracy_delta > 0 ? `+${backendAnalysis.accuracy_delta}%` : `${backendAnalysis.accuracy_delta}%`}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="bg-white/80 dark:bg-gray-900/60 p-2.5 rounded-xl border border-emerald-100 dark:border-emerald-900/50 flex items-center gap-2">
+                    <Zap size={16} className="text-blue-600 dark:text-blue-400 shrink-0" />
+                    <div>
+                      <div className="text-gray-500 dark:text-gray-400">Speed Delta</div>
+                      <div className="font-bold text-sm text-gray-900 dark:text-white">
+                        {backendAnalysis.speed_delta_seconds > 0 ? `+${backendAnalysis.speed_delta_seconds}s faster` : `${backendAnalysis.speed_delta_seconds}s`}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : isSyncing ? (
+              <div className="w-full max-w-2xl my-4 p-4 rounded-2xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 text-center text-sm text-blue-700 dark:text-blue-300 animate-pulse">
+                Synchronizing results with participant record…
+              </div>
+            ) : backendError ? (
+              <div className="w-full max-w-2xl my-4 p-3 rounded-2xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-300 text-center">
+                Saved locally: {backendError}
+              </div>
+            ) : null}
+
             {/* Developer Telemetry Drawer */}
             <details className="w-full max-w-2xl bg-gray-50 dark:bg-gray-800/30 border border-gray-200 dark:border-gray-800 rounded-2xl text-left overflow-hidden mb-8">
               <summary 
@@ -402,11 +538,14 @@ export default function EmotionRecognition({ onClose }) {
                 <pre className="bg-gray-900 text-gray-100 p-4 rounded-xl text-xs font-mono overflow-x-auto">
                   <code>{JSON.stringify({
                     game: "emotion-recognition",
+                    participant_id: activeParticipantId || "child_dev_123",
+                    participant_name: participantName,
                     rounds_completed: totalRounds,
                     correct_recognitions: correctCount,
                     re_cues_needed: wrongAttempts,
                     accuracy: parseFloat(accuracyPercent),
                     average_latency_sec: parseFloat(avgSpeed),
+                    backend_synced: !!backendAnalysis,
                     timestamp: new Date().toISOString()
                   }, null, 2)}</code>
                 </pre>
@@ -415,7 +554,7 @@ export default function EmotionRecognition({ onClose }) {
 
             <button 
               onClick={handleStart}
-              className="px-8 py-3.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-full font-bold shadow-md hover:shadow-lg transition flex items-center gap-2"
+              className="px-8 py-3.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-full font-bold shadow-md hover:shadow-lg transition flex items-center gap-2 cursor-pointer"
             >
               <RotateCcw size={18} />
               Play Again

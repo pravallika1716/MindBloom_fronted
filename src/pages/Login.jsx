@@ -1,11 +1,10 @@
-import React, { useState } from "react";
+import { useState } from "react";
 import { useNavigate, Link } from "react-router-dom";
-import { 
-  Brain, 
-  ShieldCheck, 
-  User, 
-  Stethoscope, 
-  Sparkles, 
+import {
+  Brain,
+  ShieldCheck,
+  User,
+  Stethoscope,
   ArrowRight,
   Lock,
   Mail,
@@ -13,34 +12,51 @@ import {
   Sun
 } from "lucide-react";
 import logo from "../assets/usethis.png";
+import { login as apiLogin } from "../services/api";
 
 export default function Login({ darkMode, setDarkMode }) {
   const navigate = useNavigate();
 
-  const [role, setRole] = useState("parent"); // 'parent', 'clinician', 'researcher'
-  const [email, setEmail] = useState("parent@mindbloom.health");
-  const [password, setPassword] = useState("••••••••");
+  const [role, setRole] = useState("parent");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [isLoading, setIsLoading] = useState(false);
+  const [errorMessage, setErrorMessage] = useState("");
 
-  const handleLogin = (e) => {
+  const handleLogin = async (e) => {
     e.preventDefault();
-    navigate("/dashboard");
+
+    setErrorMessage("");
+    setIsLoading(true);
+
+    try {
+      await apiLogin(email.trim(), password);
+      navigate("/dashboard", { replace: true });
+    } catch (error) {
+      setErrorMessage(error.message || "Unable to sign in. Please try again.");
+    } finally {
+      setIsLoading(false);
+    }
   };
 
   const handleQuickDemo = (demoRole) => {
     setRole(demoRole);
-    if (demoRole === "clinician") {
-      setEmail("dr.sarah.chen@pediatrics.org");
-    } else if (demoRole === "parent") {
-      setEmail("caregiver.aarav@mindbloom.health");
-    } else {
-      setEmail("research.ise@mindbloom.edu");
-    }
-    navigate("/dashboard");
+
+    setEmail(
+      demoRole === "clinician"
+        ? "dr.sarah.chen@pediatrics.org"
+        : "caregiver.aarav@mindbloom.health"
+    );
+
+    setPassword("");
+    setErrorMessage(
+      "Demo accounts are not configured on the backend. Please use a registered account."
+    );
   };
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-slate-50 via-violet-50 to-slate-100 dark:from-gray-950 dark:via-gray-900 dark:to-gray-950 flex flex-col justify-between p-6 transition-colors duration-300">
-      
+
       {/* Top Bar */}
       <div className="max-w-7xl w-full mx-auto flex justify-between items-center py-2">
         <Link to="/" className="flex items-center gap-3">
@@ -60,7 +76,7 @@ export default function Login({ darkMode, setDarkMode }) {
 
       {/* Main Login Card */}
       <div className="max-w-md w-full mx-auto bg-white dark:bg-gray-900 rounded-3xl p-8 md:p-10 shadow-xl border border-gray-100 dark:border-gray-800 my-8">
-        
+
         <div className="text-center mb-8">
           <div className="w-16 h-16 rounded-2xl bg-violet-100 dark:bg-violet-950/60 text-violet-600 dark:text-violet-400 flex items-center justify-center mx-auto mb-4 font-bold">
             <Brain size={32} />
@@ -102,7 +118,7 @@ export default function Login({ darkMode, setDarkMode }) {
           </button>
         </div>
 
-        {/* Standard Login Form */}
+        {/* Backend Login Form */}
         <form onSubmit={handleLogin} className="space-y-4 mb-6">
           <div>
             <label className="block text-xs font-semibold uppercase tracking-wider text-gray-600 dark:text-gray-400 mb-1.5">
@@ -113,8 +129,12 @@ export default function Login({ darkMode, setDarkMode }) {
               <input
                 type="email"
                 value={email}
-                onChange={(e) => setEmail(e.target.value)}
+                onChange={(e) => {
+                  setEmail(e.target.value);
+                  setErrorMessage("");
+                }}
                 required
+                autoComplete="email"
                 className="w-full pl-11 pr-4 py-3.5 bg-slate-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl text-gray-900 dark:text-white outline-none focus:border-violet-500 text-sm font-medium"
               />
             </div>
@@ -129,19 +149,34 @@ export default function Login({ darkMode, setDarkMode }) {
               <input
                 type="password"
                 value={password}
-                onChange={(e) => setPassword(e.target.value)}
+                onChange={(e) => {
+                  setPassword(e.target.value);
+                  setErrorMessage("");
+                }}
                 required
+                autoComplete="current-password"
                 className="w-full pl-11 pr-4 py-3.5 bg-slate-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl text-gray-900 dark:text-white outline-none focus:border-violet-500 text-sm font-medium"
               />
             </div>
           </div>
 
+          {errorMessage && (
+            <p
+              role="alert"
+              aria-live="polite"
+              className="text-sm text-red-600 dark:text-red-400 text-center"
+            >
+              {errorMessage}
+            </p>
+          )}
+
           <button
             type="submit"
-            className="w-full bg-violet-600 hover:bg-violet-700 text-white py-3.5 rounded-xl font-bold transition shadow-md hover:shadow-lg flex items-center justify-center gap-2 cursor-pointer"
+            disabled={isLoading}
+            className="w-full bg-violet-600 hover:bg-violet-700 disabled:opacity-60 disabled:cursor-not-allowed text-white py-3.5 rounded-xl font-bold transition shadow-md hover:shadow-lg flex items-center justify-center gap-2 cursor-pointer"
           >
-            Sign In to Dashboard
-            <ArrowRight size={18} />
+            {isLoading ? "Signing In..." : "Sign In to Dashboard"}
+            {!isLoading && <ArrowRight size={18} />}
           </button>
         </form>
 
@@ -159,6 +194,7 @@ export default function Login({ darkMode, setDarkMode }) {
               <span>Demo as Caregiver (Aarav M.)</span>
               <span className="text-violet-600 dark:text-violet-400 font-bold">Access →</span>
             </button>
+
             <button
               type="button"
               onClick={() => handleQuickDemo("clinician")}

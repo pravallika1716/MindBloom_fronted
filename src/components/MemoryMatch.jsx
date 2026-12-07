@@ -1,15 +1,17 @@
-import React, { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef } from "react";
 import { 
   ArrowLeft, 
   RotateCcw, 
   ChevronDown, 
   ChevronUp, 
   Gamepad2, 
-  Check, 
-  Award,
-  Terminal
+  Terminal,
+  ShieldCheck,
+  TrendingUp,
+  Zap
 } from "lucide-react";
 import { mindbloomStorage } from "../utils/mindbloomStorage";
+import { startGameSession, recordGameEvent, completeGameSession } from "../services/api";
 import "./MemoryMatch.css";
 
 // Vector SVG objects (Dog, Cat, Apple, Car, Star)
@@ -143,7 +145,10 @@ const TRY_AGAIN_FEEDBACK = [
   "Where could they be? Let's check! 🕵️"
 ];
 
-export default function MemoryMatch({ onClose }) {
+export default function MemoryMatch({ onClose, participant, participantId, onSessionCompleted, assessmentId }) {
+  const activeParticipantId = participantId || participant?.id || participant?.child_id;
+  const participantName = participant?.name || "Participant";
+
   // Game workflow state: START, PLAY, COMPLETE
   const [gameState, setGameState] = useState("START");
   
@@ -157,11 +162,26 @@ export default function MemoryMatch({ onClose }) {
   const [isEvaluating, setIsEvaluating] = useState(false);
   const [sessionID, setSessionID] = useState("");
   const [showDevLog, setShowDevLog] = useState(false);
+
+  // Backend Integration state
+  const [backendSessionId, setBackendSessionId] = useState(null);
+  const [backendAnalysis, setBackendAnalysis] = useState(null);
+  const [backendError, setBackendError] = useState("");
+  const [isSyncing, setIsSyncing] = useState(false);
+  const sessionCompletedRef = useRef(false);
+  const idempotencyKeyRef = useRef(null);
   
   // HUD feedback banner
   const [feedback, setFeedback] = useState({ text: "Find the matching pairs!", type: "info" });
   
   const timerRef = useRef(null);
+
+  const stopTimer = () => {
+    if (timerRef.current) {
+      clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+  };
 
   // Clean timer interval on unmount
   useEffect(() => {
@@ -180,19 +200,30 @@ export default function MemoryMatch({ onClose }) {
     return () => stopTimer();
   }, [gameState]);
 
-  const stopTimer = () => {
-    if (timerRef.current) {
-      clearInterval(timerRef.current);
-      timerRef.current = null;
-    }
-  };
-
   const showFeedback = (text, type) => {
     setFeedback({ text, type });
   };
 
+  const sendEvent = async (eventType, eventData, latencyMs) => {
+    if (!backendSessionId) return;
+    try {
+      await recordGameEvent(backendSessionId, {
+        event_type: eventType,
+        event_data: eventData,
+        latency_ms: latencyMs,
+      });
+    } catch (err) {
+      console.warn(`[MemoryMatch] Failed to record event ${eventType}:`, err);
+    }
+  };
+
   // Fisher-Yates card shuffle
-  const initGameSession = () => {
+  const initGameSession = async () => {
+    stopTimer();
+    sessionCompletedRef.current = false;
+    setBackendAnalysis(null);
+    setBackendError("");
+
     const freshSessionID = 'mem_' + Math.floor(100000 + Math.random() * 900000);
     setSessionID(freshSessionID);
     
@@ -222,6 +253,75 @@ export default function MemoryMatch({ onClose }) {
 
     setCards(cardObjects);
     setGameState("PLAY");
+
+    // Initiate authoritative backend session if participant selected
+    if (activeParticipantId) {
+      const idempKey = `mm_${activeParticipantId}_${Date.now()}`;
+      idempotencyKeyRef.current = idempKey;
+      try {
+        const started = await startGameSession(activeParticipantId, "memory-match", {
+          idempotency_key: idempKey,
+          assessment_id: assessmentId || mindbloomStorage.getActiveAssessmentId() || undefined,
+        });
+        if (started?.session_id) {
+          setBackendSessionId(started.session_id);
+          setSessionID(started.session_id);
+        }
+      } catch (err) {
+        console.warn("[MemoryMatch] Backend session initialization error:", err);
+        setBackendError(err.message || "Working in local mode");
+      }
+    }
+  };
+
+  const handleComplete = async (finalAttempts, finalWrong, finalTime) => {
+    if (sessionCompletedRef.current) return;
+    sessionCompletedRef.current = true;
+    setGameState("COMPLETE");
+    stopTimer();
+
+    const finalAcc = finalAttempts > 0 ? ((5 / finalAttempts) * 100) : 100;
+    const avgReactionMs = finalTime > 0 ? Math.round((finalTime / Math.max(1, finalAttempts)) * 1000) : 1200;
+
+    // 1. Local fallback persistence
+    mindbloomStorage.saveTherapySession({
+      game_name: "Memory Match",
+      level: "5 Pairs (Animals/Objects)",
+      child_id: activeParticipantId || "child_dev_123",
+      correct_matches: 5,
+      wrong_attempts: finalWrong,
+      total_attempts: finalAttempts,
+      accuracy: parseFloat(finalAcc.toFixed(1)),
+      completion_time: finalTime,
+      is_synced: !!backendSessionId,
+    });
+
+    // 2. Authoritative backend completion
+    if (backendSessionId) {
+      setIsSyncing(true);
+      try {
+        const res = await completeGameSession(backendSessionId, {
+          accuracy: parseFloat(finalAcc.toFixed(1)),
+          completion_time_sec: finalTime,
+          reaction_time_ms: avgReactionMs,
+          completion_rate: 1.0,
+          total_attempts: finalAttempts,
+          correct_matches: 5,
+          wrong_attempts: finalWrong,
+        });
+        if (res?.analysis) {
+          setBackendAnalysis(res.analysis);
+        }
+        if (onSessionCompleted) {
+          onSessionCompleted(res);
+        }
+      } catch (err) {
+        console.warn("[MemoryMatch] Backend completion submission error:", err);
+        setBackendError(err.message || "Failed to submit final metrics to backend");
+      } finally {
+        setIsSyncing(false);
+      }
+    }
   };
 
   // Card click callback
@@ -240,10 +340,13 @@ export default function MemoryMatch({ onClose }) {
     const nextFlipped = [...flippedCards, index];
     setFlippedCards(nextFlipped);
 
+    sendEvent("CARD_FLIP", { card_index: index, card_name: selectedCard.name });
+
     // If second card selected, evaluate match
     if (nextFlipped.length === 2) {
       setIsEvaluating(true);
-      setTotalAttempts(prev => prev + 1);
+      const newAttempts = totalAttempts + 1;
+      setTotalAttempts(newAttempts);
       
       const [firstIdx, secondIdx] = nextFlipped;
       const cardA = cards[firstIdx];
@@ -257,35 +360,27 @@ export default function MemoryMatch({ onClose }) {
           matchedCards[secondIdx].isMatched = true;
           setCards(matchedCards);
           
-          setCorrectMatches(prev => {
-            const newCount = prev + 1;
-            if (newCount === 5) {
-              setGameState("COMPLETE");
-              const finalAcc = totalAttempts > 0 ? ((5 / totalAttempts) * 100) : 100;
-              mindbloomStorage.saveTherapySession({
-                game_name: "Memory Match",
-                level: "5 Pairs (Animals/Objects)",
-                correct_matches: 5,
-                wrong_attempts: wrongAttempts,
-                total_attempts: totalAttempts,
-                accuracy: parseFloat(finalAcc.toFixed(1)),
-                completion_time: elapsedSeconds
-              });
-            }
-            return newCount;
-          });
+          const newCount = correctMatches + 1;
+          setCorrectMatches(newCount);
+          sendEvent("MATCH_SUCCESS", { pair_name: cardA.name, total_matches: newCount });
+
+          if (newCount === 5) {
+            handleComplete(newAttempts, wrongAttempts, elapsedSeconds);
+          }
 
           setFlippedCards([]);
           setIsEvaluating(false);
           
-          const successMsg = SUCCESS_FEEDBACK[Math.floor(Math.random() * SUCCESS_FEEDBACK.length)];
+          const successMsg = SUCCESS_FEEDBACK[newCount % SUCCESS_FEEDBACK.length];
           showFeedback(successMsg, "success");
         }, 500);
       } else {
         // Mismatched
-        setWrongAttempts(prev => prev + 1);
+        const newWrong = wrongAttempts + 1;
+        setWrongAttempts(newWrong);
+        sendEvent("MISMATCH", { cardA: cardA.name, cardB: cardB.name, wrong_attempts: newWrong });
         
-        const tryAgainMsg = TRY_AGAIN_FEEDBACK[Math.floor(Math.random() * TRY_AGAIN_FEEDBACK.length)];
+        const tryAgainMsg = TRY_AGAIN_FEEDBACK[newWrong % TRY_AGAIN_FEEDBACK.length];
         showFeedback(tryAgainMsg, "warning");
 
         const markedCards = [...updatedCards];
@@ -321,7 +416,8 @@ export default function MemoryMatch({ onClose }) {
   const telemetryData = {
     game_name: "Memory Match",
     session_id: sessionID,
-    child_id: "child_dev_123",
+    child_id: activeParticipantId || "child_dev_123",
+    participant_name: participantName,
     level: "easy",
     total_cards: 10,
     total_pairs: 5,
@@ -331,6 +427,7 @@ export default function MemoryMatch({ onClose }) {
     accuracy: parseFloat(accuracyRate.toFixed(2)),
     completion_time: elapsedSeconds,
     completed: gameState === "COMPLETE",
+    backend_synced: !!backendAnalysis,
     timestamp: new Date().toISOString()
   };
 
@@ -439,7 +536,9 @@ export default function MemoryMatch({ onClose }) {
           <div className="game-panel">
             <div className="success-banner">🎉</div>
             <h2 className="completion-title">Great Job!</h2>
-            <p className="completion-sub">You found all the matching pictures!</p>
+            <p className="completion-sub">
+              {participantName ? `Completed for ${participantName}!` : "You found all the matching pictures!"}
+            </p>
 
             <div className="results-grid">
               <div className="result-tile">
@@ -459,6 +558,47 @@ export default function MemoryMatch({ onClose }) {
               </div>
             </div>
 
+            {/* Backend Clinical Verification Analysis Card */}
+            {backendAnalysis ? (
+              <div className="my-6 p-4 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-left">
+                <div className="flex items-center gap-2 text-emerald-800 dark:text-emerald-300 font-semibold mb-2">
+                  <ShieldCheck size={20} className="text-emerald-600 dark:text-emerald-400" />
+                  <span>Clinical Record Synchronized</span>
+                </div>
+                <p className="text-sm text-emerald-700 dark:text-emerald-300 font-medium mb-3">
+                  Status: <span className="font-bold">{backendAnalysis.status}</span>
+                </p>
+                <div className="grid grid-cols-2 gap-3 text-xs text-gray-700 dark:text-gray-300">
+                  <div className="bg-white/80 dark:bg-gray-900/60 p-2.5 rounded-xl border border-emerald-100 dark:border-emerald-900/50 flex items-center gap-2">
+                    <TrendingUp size={16} className="text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    <div>
+                      <div className="text-gray-500 dark:text-gray-400">Accuracy Trend</div>
+                      <div className="font-bold text-sm text-gray-900 dark:text-white">
+                        {backendAnalysis.accuracy_delta > 0 ? `+${backendAnalysis.accuracy_delta}%` : `${backendAnalysis.accuracy_delta}%`}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="bg-white/80 dark:bg-gray-900/60 p-2.5 rounded-xl border border-emerald-100 dark:border-emerald-900/50 flex items-center gap-2">
+                    <Zap size={16} className="text-blue-600 dark:text-blue-400 shrink-0" />
+                    <div>
+                      <div className="text-gray-500 dark:text-gray-400">Speed Delta</div>
+                      <div className="font-bold text-sm text-gray-900 dark:text-white">
+                        {backendAnalysis.speed_delta_seconds > 0 ? `+${backendAnalysis.speed_delta_seconds}s faster` : `${backendAnalysis.speed_delta_seconds}s`}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : isSyncing ? (
+              <div className="my-6 p-4 rounded-2xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 text-center text-sm text-blue-700 dark:text-blue-300 animate-pulse">
+                Synchronizing results with participant record…
+              </div>
+            ) : backendError ? (
+              <div className="my-6 p-3 rounded-2xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-300 text-center">
+                Saved locally: {backendError}
+              </div>
+            ) : null}
+
             {/* Telemetry log for FastAPI integration debugging */}
             <details className="data-integration-details">
               <summary 
@@ -467,12 +607,12 @@ export default function MemoryMatch({ onClose }) {
               >
                 <span className="flex items-center gap-2">
                   <Terminal size={14} />
-                  Devynex Session Data Log (Developer Preview)
+                  MindBloom Session Telemetry Log
                 </span>
                 {showDevLog ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
               </summary>
               <div className="data-content">
-                <p>Below is the structured data package ready to send to the FastAPI/PostgreSQL database:</p>
+                <p>Structured clinical data package synchronized with FastAPI backend:</p>
                 <pre>
                   <code>{JSON.stringify(telemetryData, null, 2)}</code>
                 </pre>

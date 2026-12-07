@@ -1,18 +1,17 @@
-import React, { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef } from "react";
 import { 
   ArrowLeft, 
   RotateCcw, 
-  Sparkles, 
   Eye, 
-  Target, 
-  Award, 
-  Volume2, 
-  Check, 
   Terminal,
   ChevronDown,
-  ChevronUp
+  ChevronUp,
+  ShieldCheck,
+  TrendingUp,
+  Zap
 } from "lucide-react";
 import { mindbloomStorage } from "../utils/mindbloomStorage";
+import { startGameSession, recordGameEvent, completeGameSession } from "../services/api";
 
 // 9 calm celestial positions for the star
 const GRID_CELLS = [
@@ -55,7 +54,20 @@ const playSoftChime = () => {
   }
 };
 
-export default function FocusTraining({ onClose }) {
+const getNow = () => Date.now();
+const getRandomCell = (exclude) => {
+  let cell;
+  do {
+    cell = Math.floor(Math.random() * 9);
+  } while (cell === exclude);
+  return cell;
+};
+const getRandomGlowDelay = () => 1200 + Math.random() * 1300;
+
+export default function FocusTraining({ onClose, participant, participantId, onSessionCompleted, assessmentId }) {
+  const activeParticipantId = participantId || participant?.id || participant?.child_id;
+  const participantName = participant?.name || "Participant";
+
   const [gameState, setGameState] = useState("START"); // START, PLAY, COMPLETE
   const [roundNumber, setRoundNumber] = useState(1);
   const totalRounds = 8;
@@ -73,16 +85,39 @@ export default function FocusTraining({ onClose }) {
   const [sessionStartTime, setSessionStartTime] = useState(0);
   const [showTelemetry, setShowTelemetry] = useState(false);
 
+  // Backend Integration state
+  const [backendSessionId, setBackendSessionId] = useState(null);
+  const [backendAnalysis, setBackendAnalysis] = useState(null);
+  const [backendError, setBackendError] = useState("");
+  const [isSyncing, setIsSyncing] = useState(false);
+  const sessionCompletedRef = useRef(false);
+  const idempotencyKeyRef = useRef(null);
+
   const moveTimeoutRef = useRef(null);
   const glowTimeoutRef = useRef(null);
 
+  const clearTimers = () => {
+    if (moveTimeoutRef.current) clearTimeout(moveTimeoutRef.current);
+    if (glowTimeoutRef.current) clearTimeout(glowTimeoutRef.current);
+  };
+
   // Cleanup on unmount
   useEffect(() => {
-    return () => {
-      clearTimeout(moveTimeoutRef.current);
-      clearTimeout(glowTimeoutRef.current);
-    };
+    return () => clearTimers();
   }, []);
+
+  const sendEvent = async (eventType, eventData, latencyMs) => {
+    if (!backendSessionId) return;
+    try {
+      await recordGameEvent(backendSessionId, {
+        event_type: eventType,
+        event_data: eventData,
+        latency_ms: latencyMs,
+      });
+    } catch (err) {
+      console.warn(`[FocusTraining] Failed to record event ${eventType}:`, err);
+    }
+  };
 
   // Initiate a round
   const startNextRound = (currentRnd) => {
@@ -90,30 +125,50 @@ export default function FocusTraining({ onClose }) {
     setFeedback({ text: "Watch carefully... where will it glow? 👀", type: "info" });
 
     // Pick a new random cell different from current
-    let nextCell;
-    do {
-      nextCell = Math.floor(Math.random() * 9);
-    } while (nextCell === activeCell);
+    const nextCell = getRandomCell(activeCell);
 
     setActiveCell(nextCell);
+    sendEvent("TARGET_SPAWN", { round: currentRnd, cell_index: nextCell, label: GRID_CELLS[nextCell].label });
 
     // Random calm delay between 1.2s and 2.5s before the star glows
-    const delay = 1200 + Math.random() * 1300;
+    const delay = getRandomGlowDelay();
     moveTimeoutRef.current = setTimeout(() => {
       setIsGlowing(true);
-      setRoundStartTimestamp(Date.now());
+      setRoundStartTimestamp(getNow());
       setFeedback({ text: "Now! Tap the glowing star! ⭐", type: "highlight" });
     }, delay);
   };
 
-  const handleStartGame = () => {
+  const handleStartGame = async () => {
+    sessionCompletedRef.current = false;
+    setBackendAnalysis(null);
+    setBackendError("");
+
     setHits(0);
     setEarlyTaps(0);
     setLatencies([]);
     setRoundNumber(1);
-    setSessionStartTime(Date.now());
+    const startMs = getNow();
+    setSessionStartTime(startMs);
     setGameState("PLAY");
     startNextRound(1);
+
+    if (activeParticipantId) {
+      const idempKey = `ft_${activeParticipantId}_${startMs}`;
+      idempotencyKeyRef.current = idempKey;
+      try {
+        const started = await startGameSession(activeParticipantId, "focus-training", {
+          idempotency_key: idempKey,
+          assessment_id: assessmentId || mindbloomStorage.getActiveAssessmentId() || undefined,
+        });
+        if (started?.session_id) {
+          setBackendSessionId(started.session_id);
+        }
+      } catch (err) {
+        console.warn("[FocusTraining] Backend session start warning:", err);
+        setBackendError(err.message || "Working in local mode");
+      }
+    }
   };
 
   const handleCellClick = (cellIndex) => {
@@ -121,48 +176,85 @@ export default function FocusTraining({ onClose }) {
 
     if (cellIndex === activeCell && isGlowing) {
       // Successful catch!
-      const latency = (Date.now() - roundStartTimestamp) / 1000;
-      setLatencies(prev => [...prev, latency]);
+      const latencySec = (getNow() - roundStartTimestamp) / 1000;
+      const latencyMs = Math.round(latencySec * 1000);
+      setLatencies(prev => [...prev, latencySec]);
       setHits(prev => prev + 1);
       setIsGlowing(false);
       playSoftChime();
+      sendEvent("TARGET_HIT", { round: roundNumber, cell_index: cellIndex }, latencyMs);
 
-      const cheer = GENTLE_PROMPTS[Math.floor(Math.random() * GENTLE_PROMPTS.length)];
+      const cheer = GENTLE_PROMPTS[roundNumber % GENTLE_PROMPTS.length];
       setFeedback({ text: cheer, type: "success" });
 
       setTimeout(() => {
         if (roundNumber >= totalRounds) {
-          finishGame(hits + 1, earlyTaps, [...latencies, latency]);
+          finishGame(hits + 1, earlyTaps, [...latencies, latencySec]);
         } else {
-          setRoundNumber(prev => {
-            const next = prev + 1;
-            startNextRound(next);
-            return next;
-          });
+          const next = roundNumber + 1;
+          setRoundNumber(next);
+          startNextRound(next);
         }
       }, 1200);
     } else {
       // Tapped too early or wrong cell
       setEarlyTaps(prev => prev + 1);
+      sendEvent("EARLY_TAP", { tapped_cell: cellIndex, active_cell: activeCell, glowing: isGlowing });
       setFeedback({ text: "Wait for the star to glow, then tap! 😊", type: "warning" });
     }
   };
 
-  const finishGame = (finalHits, finalEarly, finalLatencies) => {
+  const finishGame = async (finalHits, finalEarly, finalLatencies) => {
+    if (sessionCompletedRef.current) return;
+    sessionCompletedRef.current = true;
     setGameState("COMPLETE");
-    const duration = Math.round((Date.now() - sessionStartTime) / 1000);
+
+    const duration = Math.round((getNow() - sessionStartTime) / 1000);
     const totalAttempts = finalHits + finalEarly;
     const accuracy = totalAttempts > 0 ? (finalHits / totalAttempts) * 100 : 100;
+    const avgReactionMs = finalLatencies.length > 0 
+      ? Math.round((finalLatencies.reduce((a, b) => a + b, 0) / finalLatencies.length) * 1000)
+      : 1200;
 
+    // 1. Local fallback storage
     mindbloomStorage.saveTherapySession({
       game_name: "Focus Training",
       level: "Garden Star Path (8 Rounds)",
+      child_id: activeParticipantId || "child_dev_123",
       correct_matches: finalHits,
       wrong_attempts: finalEarly,
       total_attempts: totalAttempts,
       accuracy: parseFloat(accuracy.toFixed(1)),
-      completion_time: duration
+      completion_time: duration,
+      is_synced: !!backendSessionId,
     });
+
+    // 2. Authoritative backend completion
+    if (backendSessionId) {
+      setIsSyncing(true);
+      try {
+        const res = await completeGameSession(backendSessionId, {
+          accuracy: parseFloat(accuracy.toFixed(1)),
+          completion_time_sec: duration,
+          reaction_time_ms: avgReactionMs,
+          completion_rate: 1.0,
+          total_attempts: totalAttempts,
+          correct_matches: finalHits,
+          wrong_attempts: finalEarly,
+        });
+        if (res?.analysis) {
+          setBackendAnalysis(res.analysis);
+        }
+        if (onSessionCompleted) {
+          onSessionCompleted(res);
+        }
+      } catch (err) {
+        console.warn("[FocusTraining] Backend completion submission error:", err);
+        setBackendError(err.message || "Failed to submit final metrics to backend");
+      } finally {
+        setIsSyncing(false);
+      }
+    }
   };
 
   const avgLatency = latencies.length > 0 
@@ -306,7 +398,7 @@ export default function FocusTraining({ onClose }) {
               Focus Training Complete!
             </h2>
             <p className="text-gray-500 dark:text-gray-400 mb-8 max-w-md text-base">
-              You tracked the star with great calmness and attention throughout the garden!
+              {participantName ? `Completed for ${participantName} with calm attention!` : "You tracked the star with great calmness and attention throughout the garden!"}
             </p>
 
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 w-full max-w-2xl mb-8">
@@ -330,6 +422,47 @@ export default function FocusTraining({ onClose }) {
               </div>
             </div>
 
+            {/* Backend Clinical Verification Analysis Card */}
+            {backendAnalysis ? (
+              <div className="w-full max-w-2xl my-4 p-4 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-left">
+                <div className="flex items-center gap-2 text-emerald-800 dark:text-emerald-300 font-semibold mb-2">
+                  <ShieldCheck size={20} className="text-emerald-600 dark:text-emerald-400" />
+                  <span>Clinical Record Synchronized</span>
+                </div>
+                <p className="text-sm text-emerald-700 dark:text-emerald-300 font-medium mb-3">
+                  Status: <span className="font-bold">{backendAnalysis.status}</span>
+                </p>
+                <div className="grid grid-cols-2 gap-3 text-xs text-gray-700 dark:text-gray-300">
+                  <div className="bg-white/80 dark:bg-gray-900/60 p-2.5 rounded-xl border border-emerald-100 dark:border-emerald-900/50 flex items-center gap-2">
+                    <TrendingUp size={16} className="text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    <div>
+                      <div className="text-gray-500 dark:text-gray-400">Accuracy Trend</div>
+                      <div className="font-bold text-sm text-gray-900 dark:text-white">
+                        {backendAnalysis.accuracy_delta > 0 ? `+${backendAnalysis.accuracy_delta}%` : `${backendAnalysis.accuracy_delta}%`}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="bg-white/80 dark:bg-gray-900/60 p-2.5 rounded-xl border border-emerald-100 dark:border-emerald-900/50 flex items-center gap-2">
+                    <Zap size={16} className="text-blue-600 dark:text-blue-400 shrink-0" />
+                    <div>
+                      <div className="text-gray-500 dark:text-gray-400">Speed Delta</div>
+                      <div className="font-bold text-sm text-gray-900 dark:text-white">
+                        {backendAnalysis.speed_delta_seconds > 0 ? `+${backendAnalysis.speed_delta_seconds}s faster` : `${backendAnalysis.speed_delta_seconds}s`}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : isSyncing ? (
+              <div className="w-full max-w-2xl my-4 p-4 rounded-2xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 text-center text-sm text-blue-700 dark:text-blue-300 animate-pulse">
+                Synchronizing results with participant record…
+              </div>
+            ) : backendError ? (
+              <div className="w-full max-w-2xl my-4 p-3 rounded-2xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-300 text-center">
+                Saved locally: {backendError}
+              </div>
+            ) : null}
+
             {/* Developer Telemetry Drawer */}
             <details className="w-full max-w-2xl bg-gray-50 dark:bg-gray-800/30 border border-gray-200 dark:border-gray-800 rounded-2xl text-left overflow-hidden mb-8">
               <summary 
@@ -346,11 +479,14 @@ export default function FocusTraining({ onClose }) {
                 <pre className="bg-gray-900 text-gray-100 p-4 rounded-xl text-xs font-mono overflow-x-auto">
                   <code>{JSON.stringify({
                     game: "focus-training",
+                    participant_id: activeParticipantId || "child_dev_123",
+                    participant_name: participantName,
                     rounds_completed: totalRounds,
                     target_hits: hits,
                     early_attempts: earlyTaps,
                     accuracy: parseFloat(accuracyPercent),
                     average_latency_sec: parseFloat(avgLatency),
+                    backend_synced: !!backendAnalysis,
                     timestamp: new Date().toISOString()
                   }, null, 2)}</code>
                 </pre>
@@ -359,7 +495,7 @@ export default function FocusTraining({ onClose }) {
 
             <button 
               onClick={handleStartGame}
-              className="px-8 py-3.5 bg-blue-600 hover:bg-blue-700 text-white rounded-full font-bold shadow-md hover:shadow-lg transition flex items-center gap-2"
+              className="px-8 py-3.5 bg-blue-600 hover:bg-blue-700 text-white rounded-full font-bold shadow-md hover:shadow-lg transition flex items-center gap-2 cursor-pointer"
             >
               <RotateCcw size={18} />
               Play Again
