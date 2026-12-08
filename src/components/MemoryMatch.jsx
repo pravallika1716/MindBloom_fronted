@@ -662,7 +662,7 @@ export default function MemoryMatch({ onClose, participant, participantId, onSes
         )}
 
         <p className="disclaimer-note">
-          Devynex Early Screening & Therapy Support System. This game is a therapy aid and does not constitute a medical diagnosis.
+          MindBloom Early Screening & Therapy Support System. This game is a therapy aid and does not constitute a medical diagnosis.
         </p>
       </div>
     </div>

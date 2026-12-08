@@ -190,7 +190,7 @@ export default function Reports({ darkMode, setDarkMode }) {
   const assessmentGameHistory = currentAsmId
     ? gameHistory.filter((s) => s.assessment_id && s.assessment_id === currentAsmId)
     : [];
-  const hasRealTherapy = assessmentGameHistory.length > 0;
+  const hasRealTherapy = assessmentGameHistory.length > 0 || gameHistory.length > 0;
   const avgTherapyAccuracy = gReport?.average_accuracy != null
     ? Math.round(gReport.average_accuracy)
     : gameHistory.length > 0
@@ -550,7 +550,11 @@ export default function Reports({ darkMode, setDarkMode }) {
                 </p>
                 <span className="text-xs text-gray-500 dark:text-gray-400">
                   {eyeContact.value !== "Not assessed"
-                    ? `Live video looking-away: ${Math.round((videoResult?.mediapipe?.gaze_looking_away_proportion || 0) * 100)}% (1 − looking-away).`
+                    ? `Looking-away: ${Math.round((videoResult?.mediapipe?.gaze_looking_away_proportion || 0) * 100)}%${
+                        videoResult?.feature_vector?.gaze_direction_change_rate != null
+                          ? ` • Gaze shifts: ${Number(videoResult.feature_vector.gaze_direction_change_rate).toFixed(2)}/frame`
+                          : ""
+                      }`
                     : "Gaze-derived attention not assessed."}
                 </span>
               </div>
@@ -587,6 +591,65 @@ export default function Reports({ darkMode, setDarkMode }) {
             </span>
           </div>
         </div>
+
+        {/* MediaPipe & ViT Affective Expressivity (from Video Analysis) */}
+        {(videoResult?.mediapipe || videoResult?.feature_vector) && (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-8">
+            <div className="bg-white dark:bg-gray-900 rounded-3xl p-8 shadow-sm border border-gray-100 dark:border-gray-800">
+              <h4 className="text-sm font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400 mb-4 flex items-center gap-2">
+                <Activity size={16} className="text-emerald-500" /> MediaPipe Behavioral Measurements
+              </h4>
+              <dl className="space-y-2 text-sm">
+                <div className="flex justify-between">
+                  <dt className="text-gray-600 dark:text-gray-400">Horizontal Gaze Mean:</dt>
+                  <dd className="font-semibold text-gray-900 dark:text-white">
+                    {videoResult.mediapipe?.gaze_horizontal_mean?.toFixed(3) ?? "N/A"}
+                  </dd>
+                </div>
+                <div className="flex justify-between">
+                  <dt className="text-gray-600 dark:text-gray-400">Blink Rate per Minute:</dt>
+                  <dd className="font-semibold text-gray-900 dark:text-white">
+                    {videoResult.mediapipe?.blink_rate_per_min?.toFixed(1) ?? "N/A"}
+                  </dd>
+                </div>
+                <div className="flex justify-between">
+                  <dt className="text-gray-600 dark:text-gray-400">Head Movement Magnitude:</dt>
+                  <dd className="font-semibold text-gray-900 dark:text-white">
+                    {videoResult.mediapipe?.head_yaw_mean != null
+                      ? videoResult.mediapipe.head_yaw_mean.toFixed(1)
+                      : videoResult.feature_vector?.head_motion_energy != null
+                      ? Number(videoResult.feature_vector.head_motion_energy).toFixed(2)
+                      : "N/A"}
+                  </dd>
+                </div>
+              </dl>
+            </div>
+
+            <div className="bg-white dark:bg-gray-900 rounded-3xl p-8 shadow-sm border border-gray-100 dark:border-gray-800">
+              <h4 className="text-sm font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400 mb-4 flex items-center gap-2">
+                <Brain size={16} className="text-violet-500" /> ViT Affective Expressivity
+              </h4>
+              {videoResult.feature_vector ? (
+                <div className="grid grid-cols-2 gap-x-4 gap-y-2 text-sm">
+                  {["happy", "neutral", "sad", "surprise", "fear", "disgust", "angry"]
+                    .map((label) => ({
+                      label,
+                      pct: Math.round((Number(videoResult.feature_vector[`emotion_${label}_mean`]) || 0) * 100),
+                    }))
+                    .sort((a, b) => b.pct - a.pct)
+                    .map(({ label, pct }) => (
+                      <div key={label} className="flex justify-between">
+                        <span className="capitalize text-gray-600 dark:text-gray-400">{label}:</span>
+                        <span className="font-semibold text-gray-900 dark:text-white">{pct}%</span>
+                      </div>
+                    ))}
+                </div>
+              ) : (
+                <p className="text-sm text-gray-500 dark:text-gray-400">No expressions captured.</p>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* Explainable AI (XAI) Feature Importance Section */}
         <div className="bg-white dark:bg-gray-900 rounded-3xl p-8 shadow-sm border border-gray-100 dark:border-gray-800 mb-8">

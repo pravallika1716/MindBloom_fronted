@@ -403,6 +403,9 @@ export default function Upload({ darkMode, setDarkMode }) {
         setActiveAssessmentId(asmId);
         mindbloomStorage.setActiveAssessmentId(asmId);
       }
+      if (uploadedVideoRef.current) {
+        uploadedVideoRef.current.play().catch(() => {});
+      }
       const response = await analyzeUploadedVideo({
         childId, videoFile, challengeToken: challenge.challenge, durationSeconds: 30, assessmentId: asmId,
       });
@@ -677,8 +680,10 @@ export default function Upload({ darkMode, setDarkMode }) {
                                       ref={uploadedVideoRef}
                                       src={uploadedVideoUrl}
                                       controls
+                                      muted
+                                      loop
                                       playsInline
-                                      className="w-full aspect-video object-cover"
+                                      className="w-full h-auto block"
                                     />
                                     <FaceMeshCanvas videoRef={uploadedVideoRef} enabled={meshEnabled} active={true} />
                                   </div>
@@ -879,7 +884,16 @@ export default function Upload({ darkMode, setDarkMode }) {
               <Metric
                 icon={<Activity className="w-8 h-8 text-emerald-500" />}
                 label="Valid frame ratio"
-                value={results.valid_frame_ratio == null ? "—" : `${(results.valid_frame_ratio * 100).toFixed(1)}%`}
+                value={
+                  results.valid_frame_ratio == null
+                    ? "—"
+                    : `${(results.valid_frame_ratio * 100).toFixed(1)}%`
+                }
+                subtext={
+                  results.mediapipe?.gaze_looking_away_proportion != null
+                    ? `Looking-away: ${Math.round(results.mediapipe.gaze_looking_away_proportion * 100)}% • Head motion: ${Number(results.feature_vector?.head_motion_energy || 0).toFixed(2)}`
+                    : undefined
+                }
               />
               <Metric
                 icon={<Layers className="w-8 h-8 text-violet-500" />}

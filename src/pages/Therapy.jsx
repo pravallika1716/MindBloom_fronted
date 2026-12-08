@@ -252,7 +252,7 @@ export default function Therapy({ darkMode, setDarkMode }) {
                     >
                       {profiles.map((p) => (
                         <option key={p.id} value={p.id}>
-                          {p.name} ({p.age_months} mos, {p.sex ? p.sex.toUpperCase() : "N/A"})
+                          {p.name} ({(p.age_months / 12).toFixed(1).replace(/\.0$/, "")} yrs, {p.sex ? p.sex.toUpperCase() : "N/A"})
                         </option>
                       ))}
                     </select>

@@ -509,7 +509,7 @@ export default function FocusTraining({ onClose, participant, participantId, onS
               >
                 <span className="flex items-center gap-2">
                   <Terminal size={14} />
-                  Devynex / MindBloom Session Telemetry Log
+                  MindBloom Session Telemetry Log
                 </span>
                 {showTelemetry ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
               </summary>

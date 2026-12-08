@@ -12,12 +12,13 @@ import {
   Sun
 } from "lucide-react";
 import logo from "../assets/usethis.png";
-import { login as apiLogin } from "../services/api";
+import { login as apiLogin, registerUser } from "../services/api";
 
 export default function Login({ darkMode, setDarkMode }) {
   const navigate = useNavigate();
 
   const [role, setRole] = useState("parent");
+  const [authMode, setAuthMode] = useState("signin"); // "signin" | "signup"
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [isLoading, setIsLoading] = useState(false);
@@ -30,6 +31,9 @@ export default function Login({ darkMode, setDarkMode }) {
     setIsLoading(true);
 
     try {
+      if (role === "parent" && authMode === "signup") {
+        await registerUser({ email: email.trim(), password, role: "CAREGIVER" });
+      }
       await apiLogin(email.trim(), password);
       navigate("/dashboard", { replace: true });
     } catch (error) {
@@ -175,41 +179,37 @@ export default function Login({ darkMode, setDarkMode }) {
             disabled={isLoading}
             className="w-full bg-violet-600 hover:bg-violet-700 disabled:opacity-60 disabled:cursor-not-allowed text-white py-3.5 rounded-xl font-bold transition shadow-md hover:shadow-lg flex items-center justify-center gap-2 cursor-pointer"
           >
-            {isLoading ? "Signing In..." : "Sign In to Dashboard"}
+            {isLoading
+              ? role === "parent" && authMode === "signup"
+                ? "Creating Account..."
+                : "Signing In..."
+              : role === "parent" && authMode === "signup"
+              ? "Sign Up as Parent / Caregiver"
+              : "Sign In to Dashboard"}
             {!isLoading && <ArrowRight size={18} />}
           </button>
+
+          {role === "parent" && (
+            <div className="flex items-center justify-center gap-2 text-xs text-gray-500 dark:text-gray-400 pt-1">
+              <span>{authMode === "signin" ? "New parent or caregiver?" : "Already have an account?"}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthMode(authMode === "signin" ? "signup" : "signin");
+                  setErrorMessage("");
+                }}
+                className="font-bold text-violet-600 dark:text-violet-400 hover:underline cursor-pointer"
+              >
+                {authMode === "signin" ? "Sign Up" : "Sign In"}
+              </button>
+            </div>
+          )}
         </form>
-
-        {/* Quick Demo Access Buttons */}
-        <div className="pt-6 border-t border-gray-100 dark:border-gray-800">
-          <span className="text-xs font-semibold text-gray-400 uppercase tracking-wider block text-center mb-3">
-            One-Click Clinical Demo Access
-          </span>
-          <div className="flex flex-col gap-2">
-            <button
-              type="button"
-              onClick={() => handleQuickDemo("parent")}
-              className="w-full py-2.5 px-4 bg-slate-50 hover:bg-slate-100 dark:bg-gray-800 dark:hover:bg-gray-750 text-gray-700 dark:text-gray-300 rounded-xl text-xs font-semibold transition border border-gray-200 dark:border-gray-700 flex items-center justify-between cursor-pointer"
-            >
-              <span>Demo as Caregiver (Aarav M.)</span>
-              <span className="text-violet-600 dark:text-violet-400 font-bold">Access →</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => handleQuickDemo("clinician")}
-              className="w-full py-2.5 px-4 bg-slate-50 hover:bg-slate-100 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-300 rounded-xl text-xs font-semibold transition border border-gray-200 dark:border-gray-700 flex items-center justify-between cursor-pointer"
-            >
-              <span>Demo as Pediatric Clinician (Dr. Sarah Chen)</span>
-              <span className="text-blue-600 dark:text-blue-400 font-bold">Access →</span>
-            </button>
-          </div>
-        </div>
 
         {/* Compliance Footer Note */}
         <div className="mt-8 text-center flex items-center justify-center gap-1.5 text-xs text-gray-400 dark:text-gray-500">
           <ShieldCheck size={16} className="text-emerald-500" />
-          <span>Ethical AI & HIPAA Health Data Compliant Protocol</span>
+          <span>HIPAA Health Data Compliant Protocol</span>
         </div>
 
       </div>
