@@ -13,6 +13,8 @@ import {
 } from "lucide-react";
 import { mindbloomStorage } from "../utils/mindbloomStorage";
 import { startGameSession, recordGameEvent, completeGameSession } from "../services/api";
+import { submitGameCompletion } from "../utils/gameCompletion";
+import GameSyncStatus from "./GameSyncStatus";
 
 // Themes data structure
 const THEME_CONTENT = {
@@ -134,6 +136,8 @@ export default function ResponseChallenge({ onClose, participant, participantId,
   const [backendAnalysis, setBackendAnalysis] = useState(null);
   const [backendError, setBackendError] = useState("");
   const [isSyncing, setIsSyncing] = useState(false);
+  const [pendingCompletion, setPendingCompletion] = useState(null);
+  const [completionConfirmed, setCompletionConfirmed] = useState(false);
   const sessionCompletedRef = useRef(false);
   const idempotencyKeyRef = useRef(null);
 
@@ -240,30 +244,63 @@ export default function ResponseChallenge({ onClose, participant, participantId,
     });
 
     // 2. Authoritative backend completion
-    if (backendSessionId) {
+    if (backendSessionId && !isSyncing) {
+      const completionPayload = {
+        accuracy: parseFloat(finalAcc.toFixed(1)),
+        completion_time_sec: duration,
+        reaction_time_ms: avgReactionMs,
+        completion_rate: 1.0,
+        total_attempts: finalAttempts,
+        correct_matches: 10,
+        wrong_attempts: finalWrong,
+      };
+      setPendingCompletion({ sessionId: backendSessionId, payload: completionPayload });
+      setBackendError("");
       setIsSyncing(true);
-      try {
-        const res = await completeGameSession(backendSessionId, {
-          accuracy: parseFloat(finalAcc.toFixed(1)),
-          completion_time_sec: duration,
-          reaction_time_ms: avgReactionMs,
-          completion_rate: 1.0,
-          total_attempts: finalAttempts,
-          correct_matches: 10,
-          wrong_attempts: finalWrong,
-        });
-        if (res?.analysis) {
-          setBackendAnalysis(res.analysis);
+      const outcome = await submitGameCompletion({
+        sessionId: backendSessionId,
+        payload: completionPayload,
+        completeFn: completeGameSession,
+        isSubmitting: false,
+      });
+      setIsSyncing(false);
+      if (outcome.ok) {
+        setPendingCompletion(null);
+        setCompletionConfirmed(true);
+        if (outcome.res?.analysis) {
+          setBackendAnalysis(outcome.res.analysis);
         }
         if (onSessionCompleted) {
-          onSessionCompleted(res);
+          onSessionCompleted(outcome.res);
         }
-      } catch (err) {
-        console.warn("[ResponseChallenge] Backend completion submission error:", err);
-        setBackendError(err.message || "Failed to submit final metrics to backend");
-      } finally {
-        setIsSyncing(false);
+      } else {
+        setBackendError(outcome.error);
       }
+    }
+  };
+
+  const handleRetryCompletion = async () => {
+    if (!pendingCompletion || isSyncing) return;
+    setBackendError("");
+    setIsSyncing(true);
+    const outcome = await submitGameCompletion({
+      sessionId: pendingCompletion.sessionId,
+      payload: pendingCompletion.payload,
+      completeFn: completeGameSession,
+      isSubmitting: false,
+    });
+    setIsSyncing(false);
+    if (outcome.ok) {
+      setPendingCompletion(null);
+      setCompletionConfirmed(true);
+      if (outcome.res?.analysis) {
+        setBackendAnalysis(outcome.res.analysis);
+      }
+      if (onSessionCompleted) {
+        onSessionCompleted(outcome.res);
+      }
+    } else {
+      setBackendError(outcome.error);
     }
   };
 
@@ -576,15 +613,16 @@ export default function ResponseChallenge({ onClose, participant, participantId,
                   </div>
                 </div>
               </div>
-            ) : isSyncing ? (
-              <div className="w-full max-w-2xl my-4 p-4 rounded-2xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 text-center text-sm text-blue-700 dark:text-blue-300 animate-pulse">
-                Synchronizing results with participant record…
+            ) : (
+              <div className="w-full max-w-2xl my-4">
+                <GameSyncStatus
+                  isSyncing={isSyncing}
+                  backendError={backendError}
+                  completionConfirmed={completionConfirmed}
+                  onRetry={handleRetryCompletion}
+                />
               </div>
-            ) : backendError ? (
-              <div className="w-full max-w-2xl my-4 p-3 rounded-2xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-300 text-center">
-                Saved locally: {backendError}
-              </div>
-            ) : null}
+            )}
 
             {/* Telemetry panel for developer/clinician validation */}
             <details className="w-full max-w-2xl bg-gray-50 dark:bg-gray-800/30 border border-gray-200 dark:border-gray-800 rounded-2xl text-left overflow-hidden mb-8">

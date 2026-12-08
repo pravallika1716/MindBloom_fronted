@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { resolveFeatureCount, formatFeatureCount } from "./videoDisplay.js";
+import { resolveFeatureCount, formatFeatureCount, getVideoClassifierStatus, getPredictionPanelState } from "./videoDisplay.js";
 
 test("feature_count = 47 displays 47", () => {
   assert.equal(formatFeatureCount(resolveFeatureCount(47)), 47);
@@ -85,32 +85,133 @@ test("experimental_video_prediction handles unavailable and missing gracefully",
 
 import { getIllustrativeEyeContact } from "./videoDisplay.js";
 
-test("getIllustrativeEyeContact applies min(qScore+2, 100) for Boy 1 (11) and Boy 2 (13) when qScore > 50 and no videoResult", () => {
+test("getIllustrativeEyeContact uses genuine gaze_looking_away_proportion when available", () => {
   assert.deepEqual(
-    getIllustrativeEyeContact({ childId: 11, videoResult: null, hasRealQuestionnaire: true, qScore: 65 }),
-    { value: "67%", isIllustrative: true }
-  );
-  assert.deepEqual(
-    getIllustrativeEyeContact({ childId: 13, videoResult: null, hasRealQuestionnaire: true, qScore: 98 }),
-    { value: "100%", isIllustrative: true }
-  );
-  assert.deepEqual(
-    getIllustrativeEyeContact({ childId: 11, videoResult: null, hasRealQuestionnaire: true, qScore: 50 }),
-    { value: "Pending", isIllustrative: false }
-  );
-});
-
-test("getIllustrativeEyeContact prefers actual videoResult and excludes Girl 1 (12) and Girl 2 (14)", () => {
-  assert.deepEqual(
-    getIllustrativeEyeContact({ childId: 11, videoResult: { valid_frame_ratio: 0.85 }, hasRealQuestionnaire: true, qScore: 65 }),
+    getIllustrativeEyeContact({ videoResult: { mediapipe: { gaze_looking_away_proportion: 0.15 } } }),
     { value: "85%", isIllustrative: false }
   );
   assert.deepEqual(
-    getIllustrativeEyeContact({ childId: 12, videoResult: null, hasRealQuestionnaire: true, qScore: 80 }),
-    { value: "Pending", isIllustrative: false }
+    getIllustrativeEyeContact({ videoResult: { mediapipe: { gaze_looking_away_proportion: 0.0 } } }),
+    { value: "100%", isIllustrative: false }
+  );
+});
+
+test("getIllustrativeEyeContact returns Not assessed when gaze data is unavailable", () => {
+  assert.deepEqual(
+    getIllustrativeEyeContact({ videoResult: null }),
+    { value: "Not assessed", isIllustrative: false }
   );
   assert.deepEqual(
-    getIllustrativeEyeContact({ childId: 14, videoResult: null, hasRealQuestionnaire: true, qScore: 80 }),
-    { value: "Pending", isIllustrative: false }
+    getIllustrativeEyeContact({ videoResult: { valid_frame_ratio: 0.85 } }),
+    { value: "Not assessed", isIllustrative: false }
   );
+});
+
+test("getVideoClassifierStatus: successful video assessment with video_score = 1.0", () => {
+  const res = getVideoClassifierStatus({
+    currentAsmId: "asm_53e815de85df46bb",
+    videoResult: { assessment_id: "asm_53e815de85df46bb", status: "success", video_score: 1.0 },
+  });
+  assert.equal(res.state, "completed_with_score");
+  assert.equal(res.scorePercent, 100);
+  assert.equal(res.isOffline, false);
+  assert.match(res.message, /classifier prediction completed/i);
+  assert.doesNotMatch(res.message, /offline/i);
+});
+
+test("getVideoClassifierStatus: successful video processing with video_score = null", () => {
+  const res = getVideoClassifierStatus({
+    currentAsmId: "asm_1",
+    videoResult: { assessment_id: "asm_1", status: "success", video_score: null, valid_frame_ratio: 0.9 },
+  });
+  assert.equal(res.state, "completed_without_score");
+  assert.equal(res.scorePercent, null);
+  assert.equal(res.isOffline, true);
+  assert.match(res.message, /video processing completed/i);
+  assert.match(res.message, /unavailable/i);
+});
+
+test("getVideoClassifierStatus: no video assessment", () => {
+  const res = getVideoClassifierStatus({
+    currentAsmId: "asm_1",
+    videoResult: null,
+    vReport: null,
+  });
+  assert.equal(res.state, "not_assessed");
+  assert.equal(res.scorePercent, null);
+  assert.match(res.message, /has not been completed/i);
+});
+
+test("getVideoClassifierStatus: failed video assessment", () => {
+  const res = getVideoClassifierStatus({
+    currentAsmId: "asm_1",
+    videoResult: { assessment_id: "asm_1", status: "failed", video_score: null },
+  });
+  assert.equal(res.state, "failed");
+  assert.equal(res.scorePercent, null);
+  assert.match(res.message, /failed/i);
+});
+
+test("getVideoClassifierStatus: ignores video result belonging to a different assessment ID", () => {
+  const res = getVideoClassifierStatus({
+    currentAsmId: "asm_current",
+    videoResult: { assessment_id: "asm_old", status: "success", video_score: 1.0 },
+  });
+  assert.equal(res.state, "not_assessed");
+  assert.equal(res.scopedVideoResult, null);
+  assert.equal(res.scorePercent, null);
+});
+
+test("getPredictionPanelState: integrated result with video score shows score and Completed", () => {
+  const res = getPredictionPanelState({
+    models_evaluated: "integrated:asm_4d717205711b451e",
+    final_score: 0.92,
+    video_score: 1.0,
+  });
+  assert.equal(res.isMultimodalIntegrated, true);
+  assert.equal(res.finalScoreText, "92.0%");
+  assert.equal(res.subtitleText, null);
+  assert.equal(res.videoText, "Completed (100.0%)");
+});
+
+test("getPredictionPanelState: questionnaire-only result shows Not assessed", () => {
+  const res = getPredictionPanelState({
+    models_evaluated: "questionnaire_only",
+    questionnaire_score: 0.79,
+    video_score: null,
+    final_score: null,
+  });
+  assert.equal(res.isMultimodalIntegrated, false);
+  assert.equal(res.finalScoreText, "Not assessed");
+  assert.equal(res.videoText, "Not assessed");
+});
+
+test("getPredictionPanelState: video completed without classifier score shows unavailable", () => {
+  const res = getPredictionPanelState({
+    models_evaluated: "questionnaire_only",
+    video_status: "SUCCESS",
+    video_score: null,
+    final_score: null,
+  });
+  assert.equal(res.isMultimodalIntegrated, false);
+  assert.equal(res.finalScoreText, "Video Classifier Unavailable");
+  assert.match(res.videoText, /unavailable/i);
+});
+
+test("getPredictionPanelState: video failed shows failed state", () => {
+  const res = getPredictionPanelState({
+    models_evaluated: "questionnaire_only",
+    video_status: "FAILED",
+    video_score: null,
+  });
+  assert.equal(res.isMultimodalIntegrated, false);
+  assert.equal(res.finalScoreText, "Video Failed");
+  assert.match(res.videoText, /failed/i);
+});
+
+test("getPredictionPanelState: no video assessment shows Not assessed", () => {
+  const res = getPredictionPanelState({});
+  assert.equal(res.isMultimodalIntegrated, false);
+  assert.equal(res.finalScoreText, "Not assessed");
+  assert.equal(res.videoText, "Not assessed");
 });

@@ -58,6 +58,10 @@ export function clearAccessToken() {
   sessionStorage.removeItem(USER_ROLE_KEY);
   sessionStorage.removeItem(USER_NAME_KEY);
   sessionStorage.removeItem(TOKEN_EXPIRES_IN_KEY);
+  sessionStorage.removeItem("mindbloom_active_assessment_id");
+  localStorage.removeItem("mindbloom_active_assessment_id");
+  sessionStorage.removeItem("mindbloom_active_child_id");
+  localStorage.removeItem("mindbloom_active_child_id");
 }
 
 // ------------------------------
@@ -131,6 +135,10 @@ export async function registerUser({
 }
 
 export async function login(email, password) {
+  sessionStorage.removeItem("mindbloom_active_assessment_id");
+  localStorage.removeItem("mindbloom_active_assessment_id");
+  sessionStorage.removeItem("mindbloom_active_child_id");
+  localStorage.removeItem("mindbloom_active_child_id");
   const data = await apiRequest("/auth/login", {
     method: "POST",
     body: { email, password },
@@ -450,9 +458,17 @@ export async function getAssessmentReport(assessmentId) {
 // ------------------------------
 
 export async function startGameSession(participantId, gameId, payload = {}) {
+  const activeAssessmentId =
+    payload.assessment_id ??
+    (typeof window !== "undefined"
+      ? window.sessionStorage?.getItem("mindbloom_active_assessment_id") ||
+        window.localStorage?.getItem("mindbloom_active_assessment_id") ||
+        null
+      : null);
+  const body = activeAssessmentId ? { ...payload, assessment_id: activeAssessmentId } : payload;
   return apiRequest(`/api/v1/participants/${participantId}/games/${gameId}/start`, {
     method: "POST",
-    body: payload,
+    body,
   });
 }
 

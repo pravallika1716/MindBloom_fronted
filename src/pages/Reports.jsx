@@ -22,7 +22,7 @@ import {
   integrateAssessment,
 } from "../services/api";
 import { mindbloomStorage } from "../utils/mindbloomStorage";
-import { getIllustrativeEyeContact } from "../utils/videoDisplay";
+import { getIllustrativeEyeContact, getVideoClassifierStatus } from "../utils/videoDisplay";
 
 export default function Reports({ darkMode, setDarkMode }) {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -88,23 +88,9 @@ export default function Reports({ darkMode, setDarkMode }) {
         let resolvedReport = null;
         let resolvedIntegratedResult = null;
 
-        // Resolve active or specified assessment anchor
-        let effectiveAsmId = urlAssessmentId || mindbloomStorage.getActiveAssessmentId();
-
-        // If no explicit assessment ID, inspect participant's assessments list
-        if (!effectiveAsmId) {
-          try {
-            const asmList = await getParticipantAssessments(targetChild.id);
-            if (asmList && asmList.length > 0) {
-              const latestCompleted = asmList.find((a) => a.status === "COMPLETED" || a.status === "VIDEO_COMPLETED") || asmList[0];
-              if (latestCompleted) {
-                effectiveAsmId = latestCompleted.assessment_id;
-              }
-            }
-          } catch (err) {
-            console.warn("Could not query participant assessments list:", err.message);
-          }
-        }
+        // Resolve active or explicitly requested assessment anchor.
+        // Do NOT automatically fall back to historical assessments when none is active/selected.
+        const effectiveAsmId = urlAssessmentId || mindbloomStorage.getActiveAssessmentId();
 
         if (effectiveAsmId) {
           // 1. Trigger idempotent integration synthesis
@@ -190,25 +176,21 @@ export default function Reports({ darkMode, setDarkMode }) {
 
   // Compute derived clinical metrics with priority to authoritative backend assessment report
   const qReport = assessmentReport?.modalities?.questionnaire;
-  const hasRealQuestionnaire = qReport?.status === "COMPLETED" || screeningHistory.length > 0;
-  const latestScreening = screeningHistory.length > 0 ? screeningHistory[0] : null;
-  const qScore = qReport?.score != null
-    ? Math.round(qReport.score * 100)
-    : latestScreening
-    ? Math.round((latestScreening.questionnaire_score || latestScreening.hybrid_risk_score || 0) * 100)
-    : null;
+  const hasRealQuestionnaire = qReport?.status === "COMPLETED" && qReport?.score != null;
+  const qScore = hasRealQuestionnaire ? Math.round(qReport.score * 100) : null;
 
+  const currentAsmId = assessmentReport?.assessment_id || urlAssessmentId;
   const vReport = assessmentReport?.modalities?.video;
-  const hasRealVideo = (vReport && vReport.status !== "PENDING") || videoResult !== null;
-  const videoClassifierScore = vReport?.video_score != null
-    ? Math.round(vReport.video_score * 100)
-    : videoResult?.video_score != null
-    ? Math.round(videoResult.video_score * 100)
-    : null;
-  const isVideoModelOffline = hasRealVideo && videoClassifierScore === null;
+  const videoStatus = getVideoClassifierStatus({ videoResult, currentAsmId, vReport });
+  const hasRealVideo = videoStatus.state === "completed_with_score" || videoStatus.state === "completed_without_score";
+  const videoClassifierScore = videoStatus.scorePercent;
+  const isVideoModelOffline = videoStatus.isOffline;
 
   const gReport = assessmentReport?.modalities?.games;
-  const hasRealTherapy = (gReport && gReport.total_sessions > 0) || gameHistory.length > 0;
+  const assessmentGameHistory = currentAsmId
+    ? gameHistory.filter((s) => s.assessment_id && s.assessment_id === currentAsmId)
+    : [];
+  const hasRealTherapy = assessmentGameHistory.length > 0;
   const avgTherapyAccuracy = gReport?.average_accuracy != null
     ? Math.round(gReport.average_accuracy)
     : gameHistory.length > 0
@@ -226,25 +208,33 @@ export default function Reports({ darkMode, setDarkMode }) {
   let riskBand = "Pending Assessment";
 
   if (assessmentReport?.composite_score != null) {
-    displayCompositeScore = `${Math.round(assessmentReport.composite_score * 100)}%`;
+    const pct = Math.round(assessmentReport.composite_score * 100);
+    displayCompositeScore = `${pct}%`;
     compositeSubtext = assessmentReport.is_multimodal
       ? "Multimodal Hybrid Fusion"
       : "Questionnaire Screening Risk (Single Modality)";
-    riskBand = assessmentReport.risk_tier ? `${assessmentReport.risk_tier} Risk` : "Evaluated";
-  } else if (hasRealQuestionnaire && videoClassifierScore !== null && hasRealTherapy) {
-    const therapyRisk = Math.max(30, Math.min(90, Math.round(100 - avgTherapyAccuracy + 30)));
-    const weighted = Math.round(qScore * 0.40 + videoClassifierScore * 0.35 + therapyRisk * 0.25);
-    displayCompositeScore = `${weighted}%`;
-    compositeSubtext = "Weighted multimodal composite";
-    if (weighted < 45) riskBand = "Low Risk / Typical Variation";
-    else if (weighted > 75) riskBand = "High Risk / Clinical Support Indicated";
-    else riskBand = "Moderate Risk";
+    if (pct < 35) riskBand = `Low Likelihood (${pct}%) — Unlikely to have autism`;
+    else if (pct <= 65) riskBand = `Moderate Likelihood (${pct}%) — Might have autism`;
+    else riskBand = `High Likelihood (${pct}%) — High chance of autism`;
+  } else if (hasRealQuestionnaire && videoClassifierScore !== null) {
+    const rQ = qScore / 100;
+    const pV = videoClassifierScore / 100;
+    const c = 2 * Math.max(pV, 1 - pV) - 1;
+    const alpha = 0.90 - 0.60 * c;
+    const rHybrid = alpha * rQ + (1 - alpha) * pV;
+    const pct = Math.round(rHybrid * 100);
+    displayCompositeScore = `${pct}%`;
+    compositeSubtext = `Hybrid Fusion (α = ${alpha.toFixed(2)}, c = ${c.toFixed(2)})`;
+    if (rHybrid < 0.35) riskBand = `Low Likelihood (${pct}%) — Unlikely to have autism`;
+    else if (rHybrid <= 0.65) riskBand = `Moderate Likelihood (${pct}%) — Might have autism`;
+    else riskBand = `High Likelihood (${pct}%) — High chance of autism`;
   } else if (hasRealQuestionnaire) {
+    const rQ = qScore / 100;
     displayCompositeScore = `${qScore}%`;
-    compositeSubtext = "Questionnaire Screening Risk (Single Modality)";
-    if (qScore < 45) riskBand = "Low Risk / Typical Variation";
-    else if (qScore > 75) riskBand = "High Risk / Clinical Support Indicated";
-    else riskBand = "Moderate Risk";
+    compositeSubtext = "Questionnaire Screening Risk (α = 1.00, Single Modality)";
+    if (rQ < 0.35) riskBand = `Low Likelihood (${qScore}%) — Unlikely to have autism`;
+    else if (rQ <= 0.65) riskBand = `Moderate Likelihood (${qScore}%) — Might have autism`;
+    else riskBand = `High Likelihood (${qScore}%) — High chance of autism`;
   } else if (hasRealVideo) {
     displayCompositeScore = "--";
     compositeSubtext = "Questionnaire Pending • Video Classifier Unavailable";
@@ -349,7 +339,7 @@ export default function Reports({ darkMode, setDarkMode }) {
         <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 mb-8">
           <div>
             <h1 className="text-4xl md:text-5xl font-bold text-gray-900 dark:text-white mb-2">
-              AI Clinical Assessment Report
+              Assessment Report
             </h1>
             <p className="text-gray-600 dark:text-gray-400 text-lg">
               Multimodal neurodevelopmental screening fusion: Behavioral ML, Computer Vision, and Cognitive Therapy.
@@ -407,13 +397,31 @@ export default function Reports({ darkMode, setDarkMode }) {
           <div className="flex items-center gap-3">
             <div className="px-4 py-2 rounded-xl bg-violet-50 dark:bg-violet-950/40 border border-violet-200 dark:border-violet-800 text-violet-700 dark:text-violet-300 text-sm font-bold flex items-center gap-2">
               <Sparkles size={16} />
-              {videoResult ? "Live Assessment Active" : "Multimodal Fusion Active"}
+              {hasRealQuestionnaire && videoResult?.video_score != null
+                ? "Multimodal Fusion Active"
+                : hasRealQuestionnaire
+                ? "Questionnaire-Only Screening"
+                : videoResult
+                ? "Video-Only Screening"
+                : "Assessment Pending"}
             </div>
             <div className="px-4 py-2 rounded-xl bg-slate-100 dark:bg-gray-800 text-gray-700 dark:text-gray-300 text-sm font-medium">
-              Sessions Logged: {gameHistory.length}
+              Sessions Logged: {assessmentGameHistory.length}
             </div>
           </div>
         </div>
+
+        {!currentAsmId ? (
+          <div className="bg-white dark:bg-gray-900 rounded-3xl p-10 shadow-sm border border-gray-100 dark:border-gray-800 text-center my-8">
+            <h2 className="text-2xl font-bold text-gray-900 dark:text-white mb-2">
+              No assessment available yet.
+            </h2>
+            <p className="text-gray-600 dark:text-gray-400 max-w-xl mx-auto">
+              Start and complete an assessment (questionnaire, video, or therapy session) or explicitly select a historical assessment to view its report.
+            </p>
+          </div>
+        ) : (
+        <>
 
         {/* Multimodal Score Hero Cards */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-8 mb-8">
@@ -444,7 +452,9 @@ export default function Reports({ darkMode, setDarkMode }) {
                 ? "Live video feature extraction complete. Video classifier model (video_model.pkl) is offline; no synthetic ASD prediction is emitted without clinical validation. Behavioral questionnaire pending."
                 : isVideoModelOffline
                 ? "Video behavioural features were successfully extracted. Automated video classification is currently unavailable; therefore, video features were not included in the screening score."
-                : "Calculated using our hybrid screening model combining: Behavioral Questionnaire (40%), Computer Vision Gaze (35%), and Cognitive Therapy Game performance (25%)."}
+                : hasRealQuestionnaire && videoResult?.video_score != null
+                ? "Calculated using dynamic hybrid fusion combining Behavioral Questionnaire and Video Classifier outputs (weighted by video confidence)."
+                : "Calculated from the Behavioral Questionnaire screening model (questionnaire-only; video classifier not included)."}
             </p>
 
             {/* Fusion Component Weight Breakdown */}
@@ -489,29 +499,26 @@ export default function Reports({ darkMode, setDarkMode }) {
               </h2>
 
               <p className="text-gray-600 dark:text-gray-300 leading-relaxed text-base mb-6">
-                {videoResult ? (
+                {videoStatus.state === "failed" ? (
+                  <>{videoStatus.message}</>
+                ) : videoStatus.scopedVideoResult ? (
                   <>
                     Participant completed live video assessment (
                     <code className="text-xs bg-slate-100 dark:bg-gray-800 px-1 py-0.5 rounded font-mono">
-                      {videoResult.assessment_id.slice(0, 16)}…
+                      {videoStatus.scopedVideoResult.assessment_id.slice(0, 16)}…
                     </code>
-                    ). Biometric verification:{" "}
-                    <span className="font-semibold text-emerald-600 dark:text-emerald-400">
-                      {verificationDisplayLabel}
-                    </span>
-                    . Facial tracking achieved{" "}
-                    <strong>{Math.round((videoResult.valid_frame_ratio || 1.0) * 100)}%</strong> valid frame ratio
-                    across {videoResult.duration_seconds || 15}s with stable orientation. Affective expressivity recorded
+                    ). Video analysis completed for this assessment. Facial tracking achieved{" "}
+                    <strong>{Math.round((videoStatus.scopedVideoResult.valid_frame_ratio || 1.0) * 100)}%</strong> valid frame ratio
+                    across {videoStatus.scopedVideoResult.duration_seconds || 15}s with stable orientation. Affective expressivity recorded
                     via ViT (dominant emotion:{" "}
                     <span className="capitalize font-semibold">
-                      {videoResult.vit?.dominant_emotion || "neutral"}
+                      {videoStatus.scopedVideoResult.vit?.dominant_emotion || "neutral"}
                     </span>
-                    ). Video classifier model (video_model.pkl) is offline; no synthetic score was emitted.
+                    ). {videoStatus.message}
                   </>
                 ) : (
                   <>
-                    Longitudinal monitoring active for {childName}. Awaiting multimodal video assessment session for
-                    computer vision behavioral feature extraction.
+                    {videoStatus.message} Longitudinal monitoring active for {childName}.
                   </>
                 )}
               </p>
@@ -531,27 +538,20 @@ export default function Reports({ darkMode, setDarkMode }) {
         {/* 3 Metric Cards */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-8 mb-8">
           {(() => {
-            const eyeContact = getIllustrativeEyeContact({
-              childId: selectedChild?.id,
-              videoResult,
-              hasRealQuestionnaire,
-              qScore,
-            });
+            const eyeContact = getIllustrativeEyeContact({ videoResult });
             return (
               <div className="bg-white dark:bg-gray-900 rounded-3xl p-8 shadow-sm border border-gray-100 dark:border-gray-800">
                 <Eye className="w-12 h-12 text-blue-500 mb-4" />
                 <h3 className="text-xl font-bold mb-1 text-gray-900 dark:text-white">
-                  Eye Contact Consistency
+                  Gaze Attention Estimate
                 </h3>
                 <p className="text-4xl font-black text-blue-500 mb-2">
                   {eyeContact.value}
                 </p>
                 <span className="text-xs text-gray-500 dark:text-gray-400">
-                  {videoResult
-                    ? `Valid facial tracking across ${videoResult.duration_seconds || 15}s session.`
-                    : eyeContact.isIllustrative
-                      ? "Questionnaire-derived illustrative indicator (not measured eye contact)"
-                      : "Joint visual attention during video assessment."}
+                  {eyeContact.value !== "Not assessed"
+                    ? `Live video looking-away: ${Math.round((videoResult?.mediapipe?.gaze_looking_away_proportion || 0) * 100)}% (1 − looking-away).`
+                    : "Gaze-derived attention not assessed."}
                 </span>
               </div>
             );
@@ -605,7 +605,7 @@ export default function Reports({ darkMode, setDarkMode }) {
                 <span className="text-violet-600 font-bold">
                   {videoResult?.mediapipe?.gaze_looking_away_proportion != null
                     ? `Looking-away: ${Math.round(videoResult.mediapipe.gaze_looking_away_proportion * 100)}%`
-                    : "Pending"}
+                    : "Not assessed"}
                 </span>
               </div>
               <div className="w-full bg-gray-100 dark:bg-gray-800 rounded-full h-2.5 overflow-hidden">
@@ -626,7 +626,7 @@ export default function Reports({ darkMode, setDarkMode }) {
               <div className="flex justify-between text-sm font-semibold mb-1 text-gray-700 dark:text-gray-300">
                 <span>Questionnaire Screening Score</span>
                 <span className="text-blue-600 font-bold">
-                  {hasRealQuestionnaire ? `Risk Score: ${qScore}%` : "Pending"}
+                  {hasRealQuestionnaire ? `Risk Score: ${qScore}%` : "Not assessed"}
                 </span>
               </div>
               <div className="w-full bg-gray-100 dark:bg-gray-800 rounded-full h-2.5 overflow-hidden">
@@ -639,19 +639,9 @@ export default function Reports({ darkMode, setDarkMode }) {
 
             <div>
               <div className="flex justify-between text-sm font-semibold mb-1 text-gray-700 dark:text-gray-300">
-                <span>Sensory Sound &amp; Light Sensitivities</span>
-                <span className="text-amber-500 font-bold">Not Available</span>
-              </div>
-              <div className="w-full bg-gray-100 dark:bg-gray-800 rounded-full h-2.5 overflow-hidden">
-                <div className="bg-amber-500 h-2.5 rounded-full" style={{ width: "0%" }}></div>
-              </div>
-            </div>
-
-            <div>
-              <div className="flex justify-between text-sm font-semibold mb-1 text-gray-700 dark:text-gray-300">
                 <span>Cognitive Game Accuracy</span>
                 <span className="text-emerald-600 font-bold">
-                  {hasRealTherapy ? `${avgAccuracy}% Accuracy` : "Pending"}
+                  {hasRealTherapy ? `${avgAccuracy}% Accuracy` : "Not assessed"}
                 </span>
               </div>
               <div className="w-full bg-gray-100 dark:bg-gray-800 rounded-full h-2.5 overflow-hidden">
@@ -663,6 +653,9 @@ export default function Reports({ darkMode, setDarkMode }) {
             </div>
           </div>
         </div>
+
+        </>
+        )}
 
         {/* Clinical Disclaimer */}
         <div className="bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-2xl p-6 text-center">

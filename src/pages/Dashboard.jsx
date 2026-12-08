@@ -220,11 +220,6 @@ export default function Dashboard({ darkMode, setDarkMode }) {
         if (!active) return;
 
         setActiveAssessmentId(resolvedAssessmentId);
-        if (resolvedAssessmentId) {
-          mindbloomStorage.setActiveAssessmentId(resolvedAssessmentId);
-        } else {
-          mindbloomStorage.setActiveAssessmentId(null);
-        }
 
         // Fetch authoritative report
         if (resolvedAssessmentId) {
@@ -539,6 +534,25 @@ export default function Dashboard({ darkMode, setDarkMode }) {
                             </span>
                           </div>
 
+                          {/* 2b. Video Assessment Score */}
+                          <div className="p-4 rounded-2xl bg-gray-50 dark:bg-gray-800/50 border border-gray-100 dark:border-gray-800">
+                            <span className="text-xs font-semibold text-gray-500 dark:text-gray-400 block mb-1">
+                              Video Assessment Score
+                            </span>
+                            <p className="text-base font-bold text-gray-900 dark:text-white">
+                              {p.latestScreening?.video_score != null
+                                ? `${Math.round(p.latestScreening.video_score * 100)}%`
+                                : p.latestAssessment?.status === "VIDEO_COMPLETED" || p.latestAssessment?.status === "COMPLETED"
+                                ? "Unavailable"
+                                : "Pending"}
+                            </p>
+                            <span className="text-xs text-gray-400 dark:text-gray-500 block mt-0.5">
+                              {p.latestScreening?.video_score != null
+                                ? "Video classifier output"
+                                : "Awaiting video prediction"}
+                            </span>
+                          </div>
+
                           {/* 3. Video Assessment Status */}
                           <div className="p-4 rounded-2xl bg-gray-50 dark:bg-gray-800/50 border border-gray-100 dark:border-gray-800">
                             <span className="text-xs font-semibold text-gray-500 dark:text-gray-400 block mb-1">
@@ -753,7 +767,7 @@ export default function Dashboard({ darkMode, setDarkMode }) {
         <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 mb-8">
           <div>
             <h1 className="text-4xl md:text-5xl font-bold mb-2 text-gray-900 dark:text-white">
-              Clinical Dashboard
+              {userRole === "CLINICIAN" ? "Clinician Dashboard" : "Caregiver Dashboard"}
             </h1>
             <p className="text-gray-600 dark:text-gray-400 text-lg">
               AI-powered neurodevelopmental screening and longitudinal therapy progress overview.

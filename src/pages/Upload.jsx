@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import Navbar from "../components/Navbar";
+import FaceMeshCanvas from "../components/FaceMeshCanvas";
 import {
   Video, Brain, Eye, CheckCircle2, ArrowRight,
   RotateCcw, Activity, Layers, FileCheck, ShieldCheck, AlertCircle, Loader2,
@@ -72,8 +73,21 @@ export default function Upload({ darkMode, setDarkMode }) {
   const [mode, setMode] = useState("camera"); // "camera" | "upload"
   const [previewActive, setPreviewActive] = useState(false);
   const [previewNotice, setPreviewNotice] = useState("");
+  const [meshEnabled, setMeshEnabled] = useState(true);
+  const [uploadedVideoUrl, setUploadedVideoUrl] = useState(null);
   const videoRef = useRef(null);
+  const uploadedVideoRef = useRef(null);
   const previewStreamRef = useRef(null);
+
+  useEffect(() => {
+    if (!videoFile) {
+      setUploadedVideoUrl(null);
+      return;
+    }
+    const url = URL.createObjectURL(videoFile);
+    setUploadedVideoUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [videoFile]);
 
   const userRole = getUserRole();
   const isCaregiver = userRole === "CAREGIVER";
@@ -215,7 +229,18 @@ export default function Upload({ darkMode, setDarkMode }) {
   };
 
   useEffect(() => {
-    if (mode !== "camera") {
+    if (previewActive && videoRef.current && previewStreamRef.current) {
+      if (videoRef.current.srcObject !== previewStreamRef.current) {
+        videoRef.current.srcObject = previewStreamRef.current;
+        videoRef.current.play().catch(() => {});
+      }
+    }
+  }, [previewActive, childId, mode]);
+
+  useEffect(() => {
+    if (mode === "camera") {
+      startCameraPreview();
+    } else {
       stopCameraPreview();
     }
   }, [mode]);
@@ -232,10 +257,6 @@ export default function Upload({ darkMode, setDarkMode }) {
     setError("");
     setResults(null);
     setBusy(true);
-
-    // Release any active browser preview stream before backend cv2.VideoCapture(0)
-    // to prevent concurrent webcam access contention.
-    stopCameraPreview();
 
     try {
       let asmId = existingAsmId || activeAssessmentId;
@@ -276,6 +297,7 @@ export default function Upload({ darkMode, setDarkMode }) {
         feature_count: finalResult?.feature_count ?? statusRes.video?.feature_count ?? null,
         valid_frame_ratio: finalResult?.valid_frame_ratio ?? statusRes.video?.valid_frame_ratio ?? null,
         deepface_success_ratio: finalResult?.feature_vector?.deepface_success_ratio ?? null,
+        feature_vector: finalResult?.feature_vector ?? null,
         experimental_video_prediction: finalResult?.experimental_video_prediction ?? null,
         experimental_synthetic_47_prediction: finalResult?.experimental_synthetic_47_prediction ?? null,
         verification_status: finalResult?.verification?.verification_status || statusRes.video?.verification_status || "not_enforced",
@@ -316,6 +338,7 @@ export default function Upload({ darkMode, setDarkMode }) {
         feature_count: res.feature_count ?? null,
         valid_frame_ratio: res.valid_frame_ratio ?? null,
         deepface_success_ratio: res.feature_vector?.deepface_success_ratio ?? null,
+        feature_vector: res.feature_vector ?? null,
         experimental_video_prediction: res.experimental_video_prediction ?? null,
         experimental_synthetic_47_prediction: res.experimental_synthetic_47_prediction ?? null,
         verification_status: res.verification?.verification_status || res.verification_status || "not_enforced",
@@ -374,6 +397,9 @@ export default function Upload({ darkMode, setDarkMode }) {
       if (!asmId) {
         const created = await createAssessment(childId);
         asmId = created.assessment_id || created.id;
+        if (!asmId) {
+          throw new Error("Unable to create an active assessment ID for this upload.");
+        }
         setActiveAssessmentId(asmId);
         mindbloomStorage.setActiveAssessmentId(asmId);
       }
@@ -500,50 +526,20 @@ export default function Upload({ darkMode, setDarkMode }) {
                 {/* CAREGIVER WORKFLOW */}
                 {isCaregiver && (
                   <>
-                    {/* Biometrics Enrollment banner if needed */}
-                    {selectedChild && biometricStatus && !biometricStatus.is_enrolled && (
-                      <div className="rounded-2xl border border-violet-200 dark:border-violet-900 p-5 space-y-4">
-                        <h3 className="font-bold text-gray-900 dark:text-white">Optional — Enroll Reference Face Template</h3>
-                        <p className="text-sm text-gray-600 dark:text-gray-400">
-                          Enrolling a reference face template enables automated continuous participant verification during video analysis.
-                        </p>
+                    {/* Single Video Processing Consent Checkbox */}
+                    <div className="rounded-2xl border border-violet-200 dark:border-violet-900 bg-violet-50/50 dark:bg-violet-950/20 p-4">
+                      <label className="flex items-start gap-3 text-sm text-gray-700 dark:text-gray-300 cursor-pointer">
                         <input
-                          type="text"
-                          value={caregiverName}
-                          onChange={(e) => setCaregiverName(e.target.value)}
-                          placeholder="Caregiver name"
-                          className="w-full max-w-xl rounded-xl border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 p-3 text-gray-900 dark:text-white"
+                          type="checkbox"
+                          checked={caregiverConsent}
+                          onChange={(e) => setCaregiverConsent(e.target.checked)}
+                          className="mt-1"
                         />
-                        <input
-                          type="file"
-                          accept="image/jpeg,image/png,image/webp"
-                          onChange={(e) => setReferencePhoto(e.target.files?.[0] || null)}
-                          className="block w-full text-sm text-gray-600 dark:text-gray-300"
-                        />
-                        <label className="flex items-start gap-3 text-sm text-gray-700 dark:text-gray-300">
-                          <input
-                            type="checkbox"
-                            checked={caregiverConsent}
-                            onChange={(e) => setCaregiverConsent(e.target.checked)}
-                            className="mt-1"
-                          />
-                          I confirm that I am the caregiver or authorized guardian and consent to storing a protected facial reference template.
-                        </label>
-                        <button
-                          disabled={busy}
-                          onClick={handleEnrollment}
-                          className="rounded-xl bg-violet-600 hover:bg-violet-700 disabled:opacity-50 px-5 py-3 text-white font-semibold"
-                        >
-                          {busy ? "Enrolling…" : "Enroll reference photo"}
-                        </button>
-                      </div>
-                    )}
-
-                    {biometricStatus?.is_enrolled && biometricStatus?.consent_obtained && (
-                      <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/30 p-4 text-sm text-emerald-800 dark:text-emerald-200 flex items-center gap-2">
-                        <CheckCircle2 size={18} /> Biometric reference template enrolled with caregiver consent. Continuous identity gating will be applied.
-                      </div>
-                    )}
+                        <span>
+                          I confirm that I am the caregiver or authorized guardian and consent to the processing of this video for MindBloom&apos;s experimental behavioral screening assessment.
+                        </span>
+                      </label>
+                    </div>
 
                     {/* Mode Toggle: Live Camera Assessment vs Upload */}
                     <div className="flex gap-2 border-b border-gray-200 dark:border-gray-800 pb-3">
@@ -572,20 +568,48 @@ export default function Upload({ darkMode, setDarkMode }) {
                     {/* Mode A: Live Webcam (P6 CombinedVideoAssessmentService) */}
                     {mode === "camera" && (
                       <div className="border border-violet-100 dark:border-violet-900/40 bg-violet-50/40 dark:bg-violet-950/20 rounded-2xl p-6 space-y-4">
-                        <h3 className="font-bold text-gray-900 dark:text-white flex items-center gap-2">
-                          <Play size={18} className="text-violet-600" /> Start 15-Second Video Screening
-                        </h3>
+                        <div className="flex items-center justify-between gap-3 flex-wrap">
+                          <h3 className="font-bold text-gray-900 dark:text-white flex items-center gap-2">
+                            <Play size={18} className="text-violet-600" /> Start 15-Second Video Screening
+                          </h3>
+                          <button
+                            type="button"
+                            onClick={() => setMeshEnabled((prev) => !prev)}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition ${
+                              meshEnabled
+                                ? "bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-300 dark:border-sky-700"
+                                : "bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-400 border-gray-200 dark:border-gray-700"
+                            }`}
+                          >
+                            Face Mesh Overlay: {meshEnabled ? "ON" : "OFF"}
+                          </button>
+                        </div>
                         <p className="text-sm text-gray-600 dark:text-gray-400">
                           Initiates the full Section 11 pipeline using camera 0: participant face pre-verification, MediaPipe 47-dimensional landmark analysis, and ViT affective expressivity measurement.
                         </p>
-                        <div className={previewActive ? "rounded-xl overflow-hidden bg-black border border-violet-200 dark:border-violet-800 max-w-md" : "hidden"}>
-                          <video
-                            ref={videoRef}
-                            autoPlay
-                            playsInline
-                            muted
-                            className="w-full aspect-video object-cover"
-                          />
+                        {!previewActive && (
+                          <button
+                            type="button"
+                            onClick={startCameraPreview}
+                            className="rounded-lg border border-violet-300 dark:border-violet-700 bg-white dark:bg-gray-900 px-3 py-1.5 text-xs font-semibold text-violet-700 dark:text-violet-300 hover:bg-violet-50 dark:hover:bg-violet-950/40 transition"
+                          >
+                            Enable Camera Preview
+                          </button>
+                        )}
+                        <div className={previewActive || busy ? "space-y-1.5" : "hidden"}>
+                          <p className="text-xs font-semibold uppercase tracking-wide text-emerald-700 dark:text-emerald-300">
+                            {busy ? "Recording Live Assessment (Camera 0 Active)" : "Live Camera Preview (with Face Mesh)"}
+                          </p>
+                          <div className="relative rounded-xl overflow-hidden bg-black border border-violet-200 dark:border-violet-800 w-72 max-w-full">
+                            <video
+                              ref={videoRef}
+                              autoPlay
+                              playsInline
+                              muted
+                              className="w-full aspect-video object-cover"
+                            />
+                            <FaceMeshCanvas videoRef={videoRef} enabled={meshEnabled} active={previewActive || busy} />
+                          </div>
                         </div>
                         {previewNotice && (
                           <p className="text-xs text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-lg px-3 py-2">
@@ -644,7 +668,23 @@ export default function Upload({ darkMode, setDarkMode }) {
                               onChange={(e) => setVideoFile(e.target.files?.[0] || null)}
                               className="block w-full text-sm text-gray-700 dark:text-gray-300"
                             />
-                            {videoFile && <p className="text-sm text-gray-600 dark:text-gray-300 mt-2">Selected: {videoFile.name}</p>}
+                            {videoFile && (
+                              <div className="mt-3 space-y-2">
+                                <p className="text-sm text-gray-600 dark:text-gray-300">Selected: {videoFile.name}</p>
+                                {uploadedVideoUrl && (
+                                  <div className="relative rounded-xl overflow-hidden bg-black border border-violet-200 dark:border-violet-800 max-w-md">
+                                    <video
+                                      ref={uploadedVideoRef}
+                                      src={uploadedVideoUrl}
+                                      controls
+                                      playsInline
+                                      className="w-full aspect-video object-cover"
+                                    />
+                                    <FaceMeshCanvas videoRef={uploadedVideoRef} enabled={meshEnabled} active={true} />
+                                  </div>
+                                )}
+                              </div>
+                            )}
                             <button
                               disabled={busy || !videoFile}
                               onClick={handleAnalysis}
@@ -847,22 +887,12 @@ export default function Upload({ darkMode, setDarkMode }) {
                 value={results.feature_count ?? "--"}
               />
               <Metric
-                icon={<ShieldCheck className="w-8 h-8 text-blue-500" />}
-                label="Participant verification"
-                value={results.verification_status === "not_enforced" || !results.verification_status ? "Not enforced" : results.verification_status}
-              />
-              <Metric
-                icon={<Eye className="w-8 h-8 text-pink-500" />}
-                label="Video classifier"
-                value={results.video_score == null ? "Unavailable" : `${(results.video_score * 100).toFixed(1)}%`}
-              />
-              <Metric
                 icon={<Activity className="w-8 h-8 text-sky-500" />}
-                label="DeepFace success ratio"
+                label="DeepFace Analysis"
                 value={
                   typeof results.deepface_success_ratio === "number" && Number.isFinite(results.deepface_success_ratio)
-                    ? `${(results.deepface_success_ratio * 100).toFixed(1)}%`
-                    : "—"
+                    ? "Analysis completed successfully."
+                    : "Unavailable"
                 }
               />
             </div>
@@ -914,23 +944,24 @@ export default function Upload({ darkMode, setDarkMode }) {
                   <h4 className="text-sm font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400 mb-4 flex items-center gap-2">
                     <Brain size={16} className="text-violet-500" /> ViT Affective Expressivity
                   </h4>
-                  <dl className="space-y-2 text-sm">
-                    <div className="flex justify-between">
-                      <dt className="text-gray-600 dark:text-gray-400">Dominant Affect:</dt>
-                      <dd className="font-semibold capitalize text-gray-900 dark:text-white">
-                        {results.vit?.dominant_emotion || "neutral"}
-                      </dd>
+                  {results.feature_vector ? (
+                    <div className="grid grid-cols-2 gap-x-4 gap-y-2 text-sm">
+                      {["happy", "neutral", "sad", "surprise", "fear", "disgust", "angry"]
+                        .map((label) => ({
+                          label,
+                          pct: Math.round((Number(results.feature_vector[`emotion_${label}_mean`]) || 0) * 100),
+                        }))
+                        .sort((a, b) => b.pct - a.pct)
+                        .map(({ label, pct }) => (
+                          <div key={label} className="flex justify-between">
+                            <span className="capitalize text-gray-600 dark:text-gray-400">{label}:</span>
+                            <span className="font-semibold text-gray-900 dark:text-white">{pct}%</span>
+                          </div>
+                        ))}
                     </div>
-                    <div className="flex justify-between">
-                      <dt className="text-gray-600 dark:text-gray-400">Affect Interpretation:</dt>
-                      <dd className="font-semibold text-gray-900 dark:text-white text-right">
-                        {results.vit?.interpretation || "Affective expressivity recorded."}
-                      </dd>
-                    </div>
-                  </dl>
-                  <p className="text-xs text-gray-500 dark:text-gray-400 mt-3 italic">
-                    Automated facial expression estimates only — not a clinical finding.
-                  </p>
+                  ) : (
+                    <p className="text-sm text-gray-500 dark:text-gray-400">No expressions captured.</p>
+                  )}
                 </div>
               </div>
             )}

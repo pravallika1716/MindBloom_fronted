@@ -14,12 +14,14 @@ import {
   Gamepad2,
 } from "lucide-react";
 import { mindbloomStorage } from "../utils/mindbloomStorage";
+import { getPredictionPanelState } from "../utils/videoDisplay";
 import {
   createChildProfile,
   predictScreening,
   createAssessment,
   submitAssessmentQuestionnaire,
   getAssessmentQuestionnaireResult,
+  getAssessmentReport,
   getChildProfiles,
 } from "../services/api";
 
@@ -112,6 +114,44 @@ export default function Questionnaire({ darkMode, setDarkMode }) {
   // Backend integration states
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [apiPrediction, setApiPrediction] = useState(null);
+
+  useEffect(() => {
+    if (!activeAssessmentId) return;
+    let cancelled = false;
+    getAssessmentReport(activeAssessmentId)
+      .then((report) => {
+        if (cancelled || !report || report.assessment_id !== activeAssessmentId) return;
+        const vMod = report.modalities?.video;
+        const qMod = report.modalities?.questionnaire;
+        const fusion = report.fusion;
+        if (!qMod && !vMod && !fusion) return;
+        setApiPrediction((prev) => {
+          const base = prev || {};
+          const vScore = vMod?.video_score ?? base.video_score ?? null;
+          const qScore = qMod?.questionnaire_score ?? fusion?.questionnaire_score ?? base.questionnaire_score ?? null;
+          const finalScore = fusion?.hybrid_risk_score ?? base.final_score ?? null;
+          const modelsEvaluated =
+            vScore != null && qScore != null
+              ? `integrated:${activeAssessmentId}`
+              : base.models_evaluated || "questionnaire_only";
+          return {
+            ...base,
+            questionnaire_score: qScore,
+            video_score: vScore,
+            video_status: vMod?.status || base.video_status || null,
+            final_score: finalScore,
+            risk_level: fusion?.risk_level || report.risk_level || base.risk_level,
+            models_evaluated: modelsEvaluated,
+          };
+        });
+      })
+      .catch(() => {
+        // Ignore if report is not yet available
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeAssessmentId]);
   const [apiError, setApiError] = useState("");
 
   // Retain a created profile if prediction fails, avoiding
@@ -579,19 +619,19 @@ export default function Questionnaire({ darkMode, setDarkMode }) {
         <div className="bg-white dark:bg-gray-900 rounded-3xl shadow-sm p-8 mb-8 border border-gray-100 dark:border-gray-800">
 
           <h2 className="text-2xl font-bold mb-6 text-gray-900 dark:text-white">
-            Development Milestones (Age in Months)
+            Development Milestones (Age in Years)
           </h2>
 
           <div className="grid md:grid-cols-2 gap-6">
 
             <div>
               <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                Age at First Words (typical: 10–14 mos)
+                Age at First Words (typical: 1–1.2 yrs)
               </label>
 
               <input
                 type="number"
-                placeholder="Months"
+                placeholder="Years"
                 value={formData.firstWords}
                 className="w-full p-4 border border-gray-200 dark:border-gray-700 rounded-2xl bg-slate-50 dark:bg-gray-800 text-gray-900 dark:text-white outline-none focus:border-violet-500"
                 onChange={(e) => handleChange("firstWords", e.target.value)}
@@ -600,12 +640,12 @@ export default function Questionnaire({ darkMode, setDarkMode }) {
 
             <div>
               <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                Age at 2-Word Phrases (typical: 18–24 mos)
+                Age at 2-Word Phrases (typical: 1.5–2 yrs)
               </label>
 
               <input
                 type="number"
-                placeholder="Months"
+                placeholder="Years"
                 value={formData.twoWordPhrases}
                 className="w-full p-4 border border-gray-200 dark:border-gray-700 rounded-2xl bg-slate-50 dark:bg-gray-800 text-gray-900 dark:text-white outline-none focus:border-violet-500"
                 onChange={(e) => handleChange("twoWordPhrases", e.target.value)}
@@ -614,12 +654,12 @@ export default function Questionnaire({ darkMode, setDarkMode }) {
 
             <div>
               <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                Age of Sustained Eye Contact (typical: 4–6 mos)
+                Age of Sustained Eye Contact (typical: 0.3–0.5 yrs)
               </label>
 
               <input
                 type="number"
-                placeholder="Months"
+                placeholder="Years"
                 value={formData.eyeContactAge}
                 className="w-full p-4 border border-gray-200 dark:border-gray-700 rounded-2xl bg-slate-50 dark:bg-gray-800 text-gray-900 dark:text-white outline-none focus:border-violet-500"
                 onChange={(e) => handleChange("eyeContactAge", e.target.value)}
@@ -628,12 +668,12 @@ export default function Questionnaire({ darkMode, setDarkMode }) {
 
             <div>
               <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                Age of Social Smile (typical: 2–3 mos)
+                Age of Social Smile (typical: 0.2–0.3 yrs)
               </label>
 
               <input
                 type="number"
-                placeholder="Months"
+                placeholder="Years"
                 value={formData.socialSmileAge}
                 className="w-full p-4 border border-gray-200 dark:border-gray-700 rounded-2xl bg-slate-50 dark:bg-gray-800 text-gray-900 dark:text-white outline-none focus:border-violet-500"
                 onChange={(e) => handleChange("socialSmileAge", e.target.value)}
@@ -759,7 +799,7 @@ export default function Questionnaire({ darkMode, setDarkMode }) {
           ) : (
             <>
               <Sparkles size={24} />
-              Generate AI Risk Assessment
+              Generate Risk Assessment
             </>
           )}
 
@@ -841,12 +881,8 @@ export default function Questionnaire({ darkMode, setDarkMode }) {
                 </div>
 
                 {(() => {
-                  const isMultimodalIntegrated =
-                    apiPrediction.models_evaluated !== "questionnaire_only" &&
-                    !apiPrediction.models_evaluated?.startsWith("questionnaire_only:") &&
-                    apiPrediction.video_score != null &&
-                    apiPrediction.final_score != null &&
-                    Number.isFinite(Number(apiPrediction.final_score));
+                  const panelState = getPredictionPanelState(apiPrediction);
+                  const isMultimodalIntegrated = panelState.isMultimodalIntegrated;
 
                   return (
                     <div className="grid grid-cols-2 gap-4 mb-4">
@@ -861,13 +897,11 @@ export default function Questionnaire({ darkMode, setDarkMode }) {
                             ? "text-3xl font-black text-violet-600 dark:text-violet-400"
                             : "text-lg font-bold text-violet-600 dark:text-violet-400"
                         }>
-                          {isMultimodalIntegrated
-                            ? `${(Number(apiPrediction.final_score) * 100).toFixed(1)}%`
-                            : "Pending Video Assessment"}
+                          {panelState.finalScoreText}
                         </span>
-                        {!isMultimodalIntegrated && (
+                        {panelState.subtitleText && (
                           <span className="text-[11px] text-gray-500 dark:text-gray-400 block mt-0.5">
-                            Awaiting video assessment & fusion
+                            {panelState.subtitleText}
                           </span>
                         )}
                       </div>
@@ -903,9 +937,7 @@ export default function Questionnaire({ darkMode, setDarkMode }) {
 
                   <p>
                     <strong>Video assessment:</strong>{" "}
-                    {apiPrediction.video_score != null && Number.isFinite(Number(apiPrediction.video_score))
-                      ? `${(Number(apiPrediction.video_score) * 100).toFixed(1)}%`
-                      : "Not included"}
+                    {getPredictionPanelState(apiPrediction).videoText}
                   </p>
 
                   {apiPrediction.explanation && (
@@ -915,34 +947,6 @@ export default function Questionnaire({ darkMode, setDarkMode }) {
                   )}
 
                 </div>
-
-                {apiPrediction.top_features?.length > 0 && (
-
-                  <div className="mt-4 pt-4 border-t border-violet-200 dark:border-violet-900">
-
-                    <p className="text-xs font-bold uppercase tracking-wide text-gray-600 dark:text-gray-300 mb-2">
-                      Important Model Features
-                    </p>
-
-                    {apiPrediction.top_features.map((feature, index) => (
-
-                      <div
-                        key={`${feature.feature}-${index}`}
-                        className="flex justify-between text-sm py-1 text-gray-700 dark:text-gray-300"
-                      >
-                        <span>{feature.feature}</span>
-                        <span>
-                          {feature.importance != null && Number.isFinite(Number(feature.importance))
-                            ? Number(feature.importance).toFixed(3)
-                            : "—"}
-                        </span>
-                      </div>
-
-                    ))}
-
-                  </div>
-
-                )}
 
                 <p className="text-xs text-gray-500 dark:text-gray-400 mt-4 leading-relaxed">
                   {apiPrediction.disclaimer || "MindBloom is an experimental screening aid and not a diagnostic tool."}
